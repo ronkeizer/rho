@@ -280,6 +280,9 @@ needs a GTK window on Linux, and Windows isn't wired up yet).
   event. The drop/cancel callback is forwarded through a oneshot into
   `DragOutFinished(DragOutcome)`. External targets (Finder, Mail, …) do the
   copy themselves.
+- **Payload timing.** The paths are resolved on press and stored in
+  `drag_arm`, so a listing that changes before the threshold is crossed
+  (streamed chunk, reload) can't swap in a different file.
 - **Pane-to-pane.** A drag-out released over Rho's own window arrives as
   `FileDropped`, but `cursor_pos` is stale — winit sees no mouse moves during
   the OS drag loop. So while `App::drag_out` is set, `FileDropped` only marks
@@ -333,6 +336,12 @@ single message. Errors are logged per-path to stderr (no in-app error UI
 yet). On completion, both panes are force-reloaded via
 `App::reload_both_panes`, which goes through `navigate()` and therefore
 bumps generations and clears filters.
+
+Local copies (F5, Copy as, drops, pane-to-pane drag) go through
+`fs_ops::check_copy_target` first, which refuses a destination that is the
+source itself (a self-copy can truncate the file) or lies inside a source
+folder (`copy_recursive` would copy the new copy into itself forever). Both
+sides are canonicalised, so symlinked routes are caught too.
 
 ## Git info
 
