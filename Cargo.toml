@@ -20,5 +20,11 @@ async-trait = "0.1"
 rand = "0.8"
 sysinfo = "0.32"
 
+# Drag-out (dragging files from Rho into Finder / other apps). winit can only
+# receive drops, so starting a drag needs the native NSDraggingSession API.
+# macOS only for now: drag-rs needs a GTK window on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+drag = "2.1"
+
 [dev-dependencies]
 tempfile = "3"
