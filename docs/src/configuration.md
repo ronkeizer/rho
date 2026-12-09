@@ -244,7 +244,8 @@ interactive shell but not `/usr/bin:/bin` still works there. `terminal: false`
 (background) commands — and `quick_view` commands — run non-interactively via
 `sh -c`, but with the `PATH` of your **login** shell (probed once per session
 via `$SHELL -l`, so `~/.zprofile` / `~/.profile` additions such as
-`brew shellenv` apply). `PATH` additions made only in `~/.zshrc` (interactive
+`brew shellenv` apply; if the probe takes longer than 3 s it's abandoned and
+the inherited `PATH` is used). `PATH` additions made only in `~/.zshrc` (interactive
 config) are *not* picked up there — move them to `~/.zprofile`, use absolute
 paths, or wrap the command yourself (`$SHELL -lic '…'`).
 

@@ -2736,7 +2736,12 @@ fn extract_marked_path(stdout: &str) -> Option<String> {
 /// (where `brew shellenv` lives) without the job-control stderr noise an
 /// interactive (`-i`) shell emits when it has no tty. Background file_actions
 /// and quick_view commands still run under `sh -c`, just with this PATH set.
-/// `None` (probe failed) leaves the inherited PATH untouched.
+/// `None` (probe failed or timed out) leaves the inherited PATH untouched.
+///
+/// The probe is bounded by [`LOGIN_PATH_PROBE_TIMEOUT`]: a login script that
+/// stalls (waiting on a network mount, a prompt, …) would otherwise block
+/// every caller on the `OnceLock` — including Quick View, whose own command
+/// timeout only starts after this returns.
 #[cfg(not(windows))]
 pub fn login_shell_path() -> Option<&'static str> {
     static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -2744,18 +2749,64 @@ pub fn login_shell_path() -> Option<&'static str> {
         .get_or_init(|| {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             let probe = format!("printf '%s%s' '{}' \"$PATH\"", LOGIN_PATH_MARKER);
-            let output = std::process::Command::new(shell)
-                .args(["-l", "-c", &probe])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            extract_marked_path(&String::from_utf8_lossy(&output.stdout))
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args(["-l", "-c", &probe]);
+            let stdout = run_with_deadline(cmd, LOGIN_PATH_PROBE_TIMEOUT)?;
+            extract_marked_path(&stdout)
         })
         .as_deref()
+}
+
+/// Upper bound on the login-shell PATH probe. Normal profiles finish in well
+/// under a second; past this we give up and keep the inherited PATH.
+#[cfg(not(windows))]
+const LOGIN_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run `cmd` (stdin/stderr discarded) and return its stdout if it exits
+/// successfully within `timeout`. On expiry the child is killed and `None`
+/// returned. stdout is drained on a helper thread so a chatty child can't
+/// block on a full pipe, and the result is collected with `recv_timeout`
+/// rather than `join` so a grandchild still holding the pipe open can't hang
+/// us either.
+#[cfg(not(windows))]
+fn run_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let buf = rx.recv_timeout(remaining.max(Duration::from_millis(100))).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Run a custom file-action `command` (already placeholder-substituted) in the
@@ -3772,6 +3823,32 @@ mod tests {
         assert_eq!(extract_marked_path("/usr/bin:/bin"), None);
         assert_eq!(extract_marked_path(LOGIN_PATH_MARKER), None);
         assert_eq!(extract_marked_path(&format!("{}  \n", LOGIN_PATH_MARKER)), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_returns_stdout_on_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        assert_eq!(run_with_deadline(cmd, Duration::from_secs(5)).as_deref(), Some("hello"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_kills_stalled_child() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let start = std::time::Instant::now();
+        assert_eq!(run_with_deadline(cmd, Duration::from_millis(200)), None);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_rejects_failing_command() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf partial; exit 3"]);
+        assert_eq!(run_with_deadline(cmd, Duration::from_secs(5)), None);
     }
 
     #[cfg(not(windows))]
