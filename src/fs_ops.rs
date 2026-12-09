@@ -2710,6 +2710,54 @@ pub fn open_in_finder(path: &Path) -> Result<(), String> {
 // Custom file actions
 // ---------------------------------------------------------------------------
 
+/// Marker printed before `$PATH` when probing the login shell, so any noise a
+/// user's `.zprofile` / `.bash_profile` writes to stdout (a motd, `echo`s) can
+/// be skipped. See [`extract_marked_path`].
+#[cfg(not(windows))]
+const LOGIN_PATH_MARKER: &str = "__RHO_LOGIN_PATH__";
+
+/// Pull the `$PATH` value out of the login-shell probe's stdout: everything
+/// after the *last* [`LOGIN_PATH_MARKER`], trimmed. `None` when the marker is
+/// missing or the value is empty.
+#[cfg(not(windows))]
+fn extract_marked_path(stdout: &str) -> Option<String> {
+    let (_, rest) = stdout.rsplit_once(LOGIN_PATH_MARKER)?;
+    let path = rest.trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The user's login-shell `PATH`, probed once via `$SHELL -l -c` and cached.
+///
+/// A GUI app launched from the Dock / Finder inherits launchd's minimal PATH
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), so tools installed by Homebrew
+/// (`/opt/homebrew/bin`) or similar aren't found by a plain `sh -c` — e.g.
+/// a `pandoc` file_action fails with `sh: pandoc: command not found`. Running
+/// the user's shell as a *login* shell sources `.zprofile` / `.profile`
+/// (where `brew shellenv` lives) without the job-control stderr noise an
+/// interactive (`-i`) shell emits when it has no tty. Background file_actions
+/// and quick_view commands still run under `sh -c`, just with this PATH set.
+/// `None` (probe failed) leaves the inherited PATH untouched.
+#[cfg(not(windows))]
+pub fn login_shell_path() -> Option<&'static str> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+            let probe = format!("printf '%s%s' '{}' \"$PATH\"", LOGIN_PATH_MARKER);
+            let output = std::process::Command::new(shell)
+                .args(["-l", "-c", &probe])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            extract_marked_path(&String::from_utf8_lossy(&output.stdout))
+        })
+        .as_deref()
+}
+
 /// Run a custom file-action `command` (already placeholder-substituted) in the
 /// background, with `cwd` as the working directory. The command is a full
 /// shell line — run through `sh -c` (Unix) / `cmd /C` (Windows) so pipes,
@@ -2752,8 +2800,14 @@ fn run_file_action(command: &str, cwd: &Path) -> Result<(), String> {
         // the user's full PATH gets a login+interactive shell instead (see
         // `macos_terminal_run_apple_script`); background actions should use
         // absolute paths or `command: "$SHELL -lc '…'"` if they need it.
+        // We do, however, run with the login shell's PATH (see
+        // `login_shell_path`) so Homebrew tools resolve when rho was
+        // launched from the Dock.
         let mut c = std::process::Command::new("sh");
         c.args(["-c", command]);
+        if let Some(path) = login_shell_path() {
+            c.env("PATH", path);
+        }
         c
     };
     let output = cmd
@@ -2965,6 +3019,11 @@ async fn run_quick_view_command(command: &str, cwd: &Path, timeout: Duration) ->
     let mut cmd = {
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", command]);
+        // First call probes the login shell (blocking) — keep it off the
+        // async worker. Cached afterwards, so later cursor moves are free.
+        if let Ok(Some(path)) = tokio::task::spawn_blocking(login_shell_path).await {
+            c.env("PATH", path);
+        }
         c
     };
     let child = cmd
@@ -3695,6 +3754,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("dup.txt"), b"x").unwrap();
         assert!(make_file(dir.path(), "dup.txt").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn extract_marked_path_skips_profile_noise() {
+        let out = format!("Welcome!\nsome motd\n{}/opt/homebrew/bin:/usr/bin\n", LOGIN_PATH_MARKER);
+        assert_eq!(
+            extract_marked_path(&out).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn extract_marked_path_rejects_missing_or_empty() {
+        assert_eq!(extract_marked_path("/usr/bin:/bin"), None);
+        assert_eq!(extract_marked_path(LOGIN_PATH_MARKER), None);
+        assert_eq!(extract_marked_path(&format!("{}  \n", LOGIN_PATH_MARKER)), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn login_shell_path_probe_returns_a_path() {
+        // Whatever the CI shell, a login shell always has *some* PATH that
+        // includes the system bin dir `sh` itself lives in.
+        let path = login_shell_path().expect("login shell PATH probe failed");
+        assert!(path.split(':').any(|d| d == "/bin" || d == "/usr/bin"), "{path}");
     }
 
     #[cfg(not(windows))]
