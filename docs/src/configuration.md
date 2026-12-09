@@ -32,6 +32,7 @@ its default.
 | `layout.header_font_size` | int | `11` | Used for column headers, the git info bar, the filter bar, and the bottom status bar. |
 | `layout.size_column_px` | float | `80.0` | Width of the Size column. |
 | `layout.modified_column_px` | float | `140.0` | Width of the Modified column. |
+| `layout.modified_font_size` | int | `row_font_size - 2` | Font size of the Modified column (dates). |
 | `layout.mono_glyph_px` | float | `7.5` | Approximate width of a monospace glyph. Used to estimate how many characters fit in the Name column before ellipsizing. |
 | `theme.stripe` | string `#rrggbb` | _(theme-derived)_ | Zebra stripe color for odd rows (in the panes and the Processes list). Omit to fall back to a derived theme blend. |
 | `theme.cursor` | string `#rrggbb` | _(theme-derived)_ | Selection cursor color. Omit to use the iced theme's primary-strong color. |
@@ -430,6 +431,7 @@ theme:
 #     command: "pandoc -o {stem}.pdf {file}"
 # Live cursor-driven previews in the opposite pane — see the Quick view
 # section above.
+  # modified_font_size: 11   # defaults to row_font_size - 2
 # quick_view:
 #   - pattern: "*.log"
 #     label: "Tail"

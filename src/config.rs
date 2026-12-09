@@ -148,6 +148,9 @@ pub struct LayoutConfig {
     pub size_column_px: f32,
     pub modified_column_px: f32,
     pub mono_glyph_px: f32,
+    /// Font size of the Modified column. `None` = `row_font_size - 2`; read
+    /// through [`Config::modified_font_size`].
+    pub modified_font_size: Option<u16>,
 }
 
 impl Default for LayoutConfig {
@@ -159,6 +162,7 @@ impl Default for LayoutConfig {
             size_column_px: 80.0,
             modified_column_px: 140.0,
             mono_glyph_px: 7.5,
+            modified_font_size: None,
         }
     }
 }
@@ -457,6 +461,15 @@ impl Config {
             .filter(|s| !s.is_empty())
     }
 
+    /// Modified-column font size: the explicit setting, else 2pt smaller
+    /// than the row font. Never below 1.
+    pub fn modified_font_size(&self) -> u16 {
+        self.layout
+            .modified_font_size
+            .unwrap_or(self.layout.row_font_size.saturating_sub(2))
+            .max(1)
+    }
+
     pub fn row_padding_y(&self) -> u16 {
         let text_h = self.layout.row_font_size as f32 * 1.3;
         let pad = ((self.layout.row_height_px - text_h) / 2.0).max(0.0);
@@ -609,6 +622,8 @@ fn default_template_yaml() -> &'static str {
      \x20\x20size_column_px: 80.0\n\
      \x20\x20modified_column_px: 140.0\n\
      \x20\x20mono_glyph_px: 7.5\n\
+     \x20\x20# Modified-column font size; defaults to row_font_size - 2.\n\
+     \x20\x20# modified_font_size: 11\n\
      # Color overrides (#rrggbb). Comment out a field to derive it from theme.\n\
      theme:\n\
      \x20\x20folder: \"#6db4ff\"\n\
@@ -1085,6 +1100,19 @@ quick_view:
     #[test]
     fn quick_view_defaults_to_empty() {
         assert!(Config::default().quick_view.is_empty());
+    }
+
+    #[test]
+    fn modified_font_size_defaults_two_below_row_font() {
+        let mut c = Config::default();
+        c.layout.row_font_size = 13;
+        assert_eq!(c.modified_font_size(), 11);
+        c.layout.modified_font_size = Some(9);
+        assert_eq!(c.modified_font_size(), 9);
+        // Tiny row fonts don't underflow to 0.
+        c.layout.modified_font_size = None;
+        c.layout.row_font_size = 1;
+        assert_eq!(c.modified_font_size(), 1);
     }
 
     #[test]
