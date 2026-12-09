@@ -4261,3 +4261,93 @@ mod tests {
         assert!(err.contains("timed out"));
     }
 }
+
+/// 64px preview drawn under the cursor during a drag-out. The full app icon
+/// is 1024px and AppKit sizes the drag image from the bitmap's pixel size,
+/// so it needs its own small asset.
+#[cfg(target_os = "macos")]
+const DRAG_ICON: &[u8] = include_bytes!("../assets/drag-icon.png");
+
+/// Start a native OS drag session carrying `paths` as file URLs, so they can
+/// be dropped into Finder, Mail, a browser upload field, etc.
+///
+/// winit can only *receive* drops, so this goes around iced: grab the raw
+/// window handle via `window::run_with_handle` (runs on the main thread) and
+/// hand it to the `drag` crate, which builds an `NSDraggingSession`. AppKit
+/// wants a mouse event to anchor the session; drag-rs synthesises a
+/// `LeftMouseDragged` at the current cursor location, so it doesn't matter
+/// that we're a frame or two past the real event by the time this runs.
+///
+/// `start_drag` returns immediately; the drop/cancel outcome arrives later on
+/// drag-rs's callback, which we forward through a oneshot into
+/// `Message::DragOutFinished`. External drop targets perform the copy
+/// themselves. For drops back onto Rho's own window we also report the drop
+/// x in window coordinates (screen x minus window x): winit gets no mouse
+/// moves during the OS drag loop, so `App::cursor_pos` is stale and can't say
+/// which pane the drop landed on. (Only x: drag-rs flips y using the display
+/// height in *pixels*, which is wrong on Retina; x is plain screen points.)
+/// Result of a native drag-out session, see [`drag_out_task`].
+#[derive(Debug, Clone, Copy)]
+pub struct DragOutcome {
+    /// `false` if the user cancelled (Esc, or released over nothing that
+    /// accepts files).
+    pub dropped: bool,
+    /// Drop point x relative to Rho's window, if the window position is known.
+    pub window_x: Option<f32>,
+}
+
+pub fn drag_out_task(paths: Vec<PathBuf>) -> Task<Message> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Mutex;
+
+        iced::window::get_oldest().then(move |id| {
+            let Some(id) = id else {
+                return Task::done(Message::DragOutFinished(Err("no window".into())));
+            };
+            let paths = paths.clone();
+            iced::window::run_with_handle(id, move |handle| {
+                let (tx, rx) = tokio::sync::oneshot::channel::<(bool, f32)>();
+                // drag-rs wants `Fn`, so the one-shot sender lives in a Mutex.
+                let tx = Mutex::new(Some(tx));
+                drag::start_drag(
+                    &handle,
+                    drag::DragItem::Files(paths),
+                    drag::Image::Raw(DRAG_ICON.to_vec()),
+                    move |result, pos| {
+                        if let Some(tx) = tx.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send((
+                                matches!(result, drag::DragResult::Dropped),
+                                pos.x as f32,
+                            ));
+                        }
+                    },
+                    drag::Options::default(),
+                )
+                .map(|()| rx)
+                .map_err(|e| e.to_string())
+            })
+            .then(move |started| match started {
+                Ok(rx) => Task::perform(async move { rx.await.ok() }, |r| r).then(move |ended| {
+                    let Some((dropped, screen_x)) = ended else {
+                        return Task::done(Message::DragOutFinished(Err(
+                            "drag session ended without result".into(),
+                        )));
+                    };
+                    iced::window::get_position(id).map(move |win_pos| {
+                        Message::DragOutFinished(Ok(DragOutcome {
+                            dropped,
+                            window_x: win_pos.map(|p| screen_x - p.x),
+                        }))
+                    })
+                }),
+                Err(e) => Task::done(Message::DragOutFinished(Err(e))),
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        Task::none()
+    }
+}

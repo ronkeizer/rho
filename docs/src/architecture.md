@@ -250,8 +250,44 @@ position** and fires **once per file with no terminal marker**. So:
   ones in the burst see a stale `seq` and no-op.
 
 The destination pane must be local; a drop onto a remote pane sets
-`last_error` instead. Dragging files *out* of Rho isn't supported — iced 0.13
-exposes no drag-source API.
+`last_error` instead. Files that already live in the destination folder are
+filtered out (`domain::drop_sources_excluding_dest`) so a drop onto its own
+folder is a no-op rather than a copy onto itself.
+
+## File drag-out (drag from Rho, macOS)
+
+winit / iced 0.13 can only *receive* drops, so dragging files out goes around
+iced to AppKit's `NSDraggingSession` via the
+[`drag`](https://crates.io/crates/drag) crate (a macOS-only dependency; it
+needs a GTK window on Linux, and Windows isn't wired up yet).
+
+- **Gesture.** The row `button` captures the left press and only publishes
+  `RowClicked` on release, so it can't say which row was grabbed. Each row is
+  wrapped in a `mouse_area` whose `on_enter` / `on_exit` keep
+  `App::hover_row` up to date, and the `dnd_listener` additionally emits
+  `MouseLeftPressed` / `MouseLeftReleased` (`listen_with` sees events even
+  after a widget captured them). A press over a row (no modal open) sets
+  `drag_arm`; a `CursorMoved` past `domain::DRAG_THRESHOLD_PX` starts the
+  drag; a release disarms. Since AppKit's drag loop swallows the mouse-up,
+  the row button never fires `RowClicked` for a drag.
+- **Payload.** `Pane::drag_payload(row)`: the whole marked set if the grabbed
+  row is in it, otherwise just that row. Never `..`, never a remote pane.
+- **Session.** `fs_ops::drag_out_task` gets the raw window handle with
+  `window::run_with_handle` (runs on the main thread) and calls
+  `drag::start_drag` with file URLs and a 64 px preview
+  (`assets/drag-icon.png`). drag-rs synthesises the `LeftMouseDragged` event
+  AppKit needs, so it doesn't matter that this runs a frame after the real
+  event. The drop/cancel callback is forwarded through a oneshot into
+  `DragOutFinished(DragOutcome)`. External targets (Finder, Mail, …) do the
+  copy themselves.
+- **Pane-to-pane.** A drag-out released over Rho's own window arrives as
+  `FileDropped`, but `cursor_pos` is stale — winit sees no mouse moves during
+  the OS drag loop. So while `App::drag_out` is set, `FileDropped` only marks
+  the session as `landed`. On `DragOutFinished`, `domain::internal_drop_target`
+  picks the target pane from the drop point's x (drag-rs's screen x minus
+  `window::get_position`) and copies there if it's the *other* pane. Only x is
+  used: drag-rs flips y with the display height in pixels, which is wrong on
+  Retina.
 
 ## Folder watching (two watchers)
 

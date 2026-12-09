@@ -178,7 +178,7 @@ pub fn view_pane<'a>(
             .as_ref()
             .map(|i| i.modified_names.contains(&entry.name))
             .unwrap_or(false);
-        list = list.push(build_row(
+        let row_el = build_row(
             row_idx,
             name,
             size_str,
@@ -192,7 +192,14 @@ pub fn view_pane<'a>(
             name_color,
             dim_row,
             git_modified,
-        ));
+        );
+        // Hover tracking for drag-out: the row button captures the press, so
+        // the app learns which row was grabbed from the last enter/exit.
+        list = list.push(
+            mouse_area(row_el)
+                .on_enter(Message::RowHovered(side, row_idx))
+                .on_exit(Message::RowUnhovered(side, row_idx)),
+        );
     }
     list = list.push(Space::with_height(bottom_space));
 
@@ -711,7 +718,14 @@ pub fn format_size(bytes: u64) -> String {
 
 fn format_modified(t: SystemTime) -> String {
     let dt: DateTime<Local> = t.into();
-    dt.format("%-m/%-d/%y %-I:%M %p").to_string()
+    format_modified_naive(dt.naive_local())
+}
+
+/// Zero-padded month, day and hour so every timestamp is the same width
+/// (`MM/DD/YY HH:MM AM`, 17 chars) and the column lines up on both edges in
+/// the monospace font.
+fn format_modified_naive(dt: chrono::NaiveDateTime) -> String {
+    dt.format("%m/%d/%y %I:%M %p").to_string()
 }
 
 #[cfg(test)]
@@ -730,6 +744,21 @@ mod tests {
             folder: Some(Color::from_rgb(0.1, 0.2, 0.3)),
             action: Some(Color::from_rgb(0.7, 0.4, 0.7)),
         }
+    }
+
+    #[test]
+    fn format_modified_pads_month_day_and_hour() {
+        let at = |y, mo, d, h, mi| {
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap()
+        };
+        assert_eq!(format_modified_naive(at(2026, 1, 5, 9, 7)), "01/05/26 09:07 AM");
+        assert_eq!(format_modified_naive(at(2026, 12, 31, 23, 59)), "12/31/26 11:59 PM");
+        // Every timestamp is the same width, so the column aligns.
+        assert_eq!(format_modified_naive(at(2026, 1, 5, 9, 7)).len(), 17);
+        assert_eq!(format_modified_naive(at(2026, 12, 31, 23, 59)).len(), 17);
     }
 
     #[test]
