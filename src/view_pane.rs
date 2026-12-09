@@ -549,11 +549,13 @@ fn build_row<'a>(
             .wrapping(iced::widget::text::Wrapping::None),
         text(modified)
             .font(Font::MONOSPACE)
-            .size(font_size)
+            .size(config.modified_font_size())
             .width(Length::Fixed(config.layout.modified_column_px))
             .wrapping(iced::widget::text::Wrapping::None),
     ]
-    .spacing(8);
+    .spacing(8)
+    // Center cells vertically so the smaller Modified text doesn't ride high.
+    .align_y(iced::alignment::Vertical::Center);
 
     button(content)
         .on_press(msg)
