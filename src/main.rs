@@ -392,10 +392,12 @@ struct App {
     cursor_pos: Point,
     /// Listing row currently under the mouse, if any (`..` excluded).
     hover_row: Option<(Side, usize)>,
-    /// Set on left-press over a row: (side, row, press position). A
-    /// subsequent `CursorMoved` past `DRAG_THRESHOLD_PX` starts a native
-    /// drag-out; release clears it.
-    drag_arm: Option<(Side, usize, Point)>,
+    /// Set on left-press over a row: (side, payload paths, press position).
+    /// The paths are resolved at press time so a listing that changes before
+    /// the threshold is crossed (streamed chunk, reload) can't swap in a
+    /// different file. A subsequent `CursorMoved` past `DRAG_THRESHOLD_PX`
+    /// starts a native drag-out; release clears it.
+    drag_arm: Option<(Side, Vec<PathBuf>, Point)>,
     /// A native drag-out session is running from this pane with these paths.
     /// While set, `FileDropped` is not treated as an external drop: it only
     /// flips `landed`, and `DragOutFinished` decides (from the drop x) whether
@@ -1871,13 +1873,14 @@ impl App {
             }
             Message::CursorMoved(pos) => {
                 self.cursor_pos = pos;
-                if let Some((side, row, origin)) = self.drag_arm {
-                    if drag_threshold_exceeded((origin.x, origin.y), (pos.x, pos.y)) {
-                        self.drag_arm = None;
-                        let paths = self.pane(side).drag_payload(row);
+                let exceeded = self.drag_arm.as_ref().is_some_and(|(_, _, origin)| {
+                    drag_threshold_exceeded((origin.x, origin.y), (pos.x, pos.y))
+                });
+                if exceeded {
+                    if let Some((side, paths, _)) = self.drag_arm.take() {
                         // drag_out_task is a no-op off macOS; never leave
                         // drag_out set there or external drops get ignored.
-                        if !paths.is_empty() && cfg!(target_os = "macos") {
+                        if cfg!(target_os = "macos") {
                             self.drag_out = Some(DragOutState {
                                 source: side,
                                 paths: paths.clone(),
@@ -1900,7 +1903,10 @@ impl App {
             }
             Message::MouseLeftPressed => {
                 self.drag_arm = match (self.prompt.is_none(), self.hover_row) {
-                    (true, Some((side, row))) => Some((side, row, self.cursor_pos)),
+                    (true, Some((side, row))) => {
+                        let paths = self.pane(side).drag_payload(row);
+                        (!paths.is_empty()).then_some((side, paths, self.cursor_pos))
+                    }
                     _ => None,
                 };
             }

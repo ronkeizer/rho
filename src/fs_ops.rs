@@ -668,9 +668,8 @@ pub fn copy_as_task(src: Location, dst: Location) -> Task<Message> {
 
 fn run_copy_as(src: Location, dst: Location) -> Vec<(Location, Result<(), String>)> {
     let res = match (&src, &dst) {
-        (Location::Local(s), Location::Local(d)) => {
-            copy_recursive(s, d).map_err(|e| e.to_string())
-        }
+        (Location::Local(s), Location::Local(d)) => check_copy_target(s, d)
+            .and_then(|()| copy_recursive(s, d).map_err(|e| e.to_string())),
         // Same Dropbox account: copy_v2 to the exact target path.
         (
             Location::Remote { backend: sb, path: sp },
@@ -722,7 +721,8 @@ fn copy_local_to_local(
                 None => return (loc, Err("source has no file name".to_string())),
             };
             let target = dst_dir.join(name);
-            let res = copy_recursive(&src_path, &target).map_err(|e| e.to_string());
+            let res = check_copy_target(&src_path, &target)
+                .and_then(|()| copy_recursive(&src_path, &target).map_err(|e| e.to_string()));
             (loc, res)
         })
         .collect()
@@ -1437,6 +1437,34 @@ fn run_curl(args: &[&str]) -> Result<CurlResult, String> {
         });
     }
     Ok(CurlResult { status, body })
+}
+
+/// Refuse copies that would clobber or recurse into the source: `target` is
+/// the source itself (copying a file onto itself can truncate it), or lies
+/// inside a source directory (`copy_recursive` would keep copying the new
+/// copy into itself). Paths are compared after canonicalising, so symlinked
+/// routes to the same place are caught too. `target` usually doesn't exist
+/// yet, so its parent is canonicalised and the name re-joined.
+pub fn check_copy_target(src: &Path, target: &Path) -> Result<(), String> {
+    let canon_src = match std::fs::canonicalize(src) {
+        Ok(p) => p,
+        // Missing source: let copy_recursive report the real error.
+        Err(_) => return Ok(()),
+    };
+    let canon_target = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(p) => p.join(name),
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if canon_target == canon_src {
+        return Err("source and destination are the same".into());
+    }
+    if canon_src.is_dir() && canon_target.starts_with(&canon_src) {
+        return Err("can't copy a folder into itself".into());
+    }
+    Ok(())
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -3778,6 +3806,45 @@ mod tests {
         assert!(dst.join("sub/b.txt").exists());
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
         assert_eq!(std::fs::read(dst.join("sub/b.txt")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn check_copy_target_rejects_same_path_and_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = tmp.path().join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        // Onto itself.
+        assert!(check_copy_target(&file, &file).is_err());
+        assert!(check_copy_target(&dir, &dir).is_err());
+        // Folder into its own subfolder (target doesn't exist yet).
+        assert!(check_copy_target(&dir, &dir.join("sub").join("a")).is_err());
+        // Ordinary copies are fine, including a sibling sharing a name prefix.
+        std::fs::create_dir_all(tmp.path().join("ab")).unwrap();
+        assert!(check_copy_target(&dir, &tmp.path().join("ab").join("a")).is_ok());
+        assert!(check_copy_target(&file, &dir.join("f.txt")).is_ok());
+    }
+
+    #[test]
+    fn check_copy_target_sees_through_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(dir.join("sub"), &link).unwrap();
+        assert!(check_copy_target(&dir, &link.join("a")).is_err());
+    }
+
+    #[test]
+    fn copy_local_to_local_refuses_folder_into_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let res = copy_local_to_local(vec![Location::Local(dir.clone())], &dir.join("sub"));
+        assert!(res[0].1.is_err());
+        assert!(!dir.join("sub").join("a").exists());
     }
 
     #[test]
