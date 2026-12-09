@@ -241,10 +241,25 @@ sourced first and `PATH` additions — Homebrew, `~/bin`, custom tools — resol
 just like they do in a normal terminal. rho itself is a GUI process that
 inherits only the system `path_helper` `PATH`, so a binary found by an
 interactive shell but not `/usr/bin:/bin` still works there. `terminal: false`
-(background) commands run non-interactively via `sh -c` and get **only** that
-GUI `PATH` — use absolute paths, or wrap the command yourself
-(`$SHELL -lc '…'`), if a background action needs a tool outside the system
-paths.
+(background) commands — and `quick_view` commands — run non-interactively via
+`sh -c`, but with the `PATH` of your **login** shell (probed once per session
+via `$SHELL -l`, so `~/.zprofile` / `~/.profile` additions such as
+`brew shellenv` apply). `PATH` additions made only in `~/.zshrc` (interactive
+config) are *not* picked up there — move them to `~/.zprofile`, use absolute
+paths, or wrap the command yourself (`$SHELL -lic '…'`).
+
+Example — convert Markdown to PDF or HTML with pandoc (with no LaTeX
+installed, point `--pdf-engine` at an engine you do have, e.g. `typst`):
+
+```yaml
+file_actions:
+  - pattern: "*.md"
+    label: "Convert to PDF (pandoc)"
+    command: "pandoc --pdf-engine=typst -o {stem}.pdf {file}"
+  - pattern: "*.md"
+    label: "Convert to HTML (pandoc)"
+    command: "pandoc -s --embed-resources -o {stem}.html {file}"
+```
 
 With **multiple files selected** (Shift- or ⌘-click — see
 [Keybindings](./keybindings.md)), the chooser still opens against the cursor
@@ -416,6 +431,7 @@ layout:
   size_column_px: 80.0
   modified_column_px: 140.0
   mono_glyph_px: 7.5
+  # modified_font_size: 11   # defaults to row_font_size - 2
 # Optional color overrides (#rrggbb). Comment out a field to derive it from theme.
 theme:
   folder: "#6db4ff"
@@ -431,7 +447,6 @@ theme:
 #     command: "pandoc -o {stem}.pdf {file}"
 # Live cursor-driven previews in the opposite pane — see the Quick view
 # section above.
-  # modified_font_size: 11   # defaults to row_font_size - 2
 # quick_view:
 #   - pattern: "*.log"
 #     label: "Tail"
