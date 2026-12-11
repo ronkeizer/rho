@@ -813,6 +813,18 @@ pub fn merge_pending_new_files(
     }
 }
 
+/// Pick the most recently modified name from `(name, mtime)` candidates —
+/// the file the NewFiles modal should focus when it opens a folder. Missing
+/// mtimes lose to known ones; ties (and an all-unknown list) go to the later
+/// entry, i.e. the watcher's arrival order.
+pub fn newest_name(candidates: Vec<(String, Option<SystemTime>)>) -> Option<String> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .max_by_key(|(i, (_, mtime))| (*mtime, *i))
+        .map(|(_, (name, _))| name)
+}
+
 /// Connection details for a running in-app FTP server. Built by
 /// `fs_ops::ftp_start_task` when the server binds, then carried in
 /// [`Prompt::FtpInfo`] / [`Prompt::FtpReplace`] and on `App.ftp_server` for
@@ -2211,9 +2223,19 @@ impl Pane {
     /// jump). Used by the folder watcher to refresh after an external change
     /// without disrupting what the user was doing. If the cursor's entry is
     /// gone the cursor falls back to the top.
+    ///
+    /// A reload that lands while a previous load is still streaming inherits
+    /// that load's focus request instead of replacing it: mid-load the cursor
+    /// is usually still on `..`, so re-reading it would silently drop a
+    /// "jump to the new file" request (e.g. a download that keeps touching
+    /// `~/Downloads` right after the NewFiles modal navigated there).
     pub fn reload(&mut self) -> u64 {
-        self.pending_focus = self.cursor_name();
-        self.focus_jump = false;
+        if self.loading {
+            self.pending_focus = self.pending_focus.take().or_else(|| self.cursor_name());
+        } else {
+            self.pending_focus = self.cursor_name();
+            self.focus_jump = false;
+        }
         self.entries.clear();
         self.visible_indices.clear();
         self.selected = 0;
@@ -2558,6 +2580,39 @@ mod tests {
         );
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1, vec!["a.zip".to_string(), "b.zip".to_string()]);
+    }
+
+    #[test]
+    fn newest_name_picks_latest_mtime() {
+        let t = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let got = newest_name(vec![
+            ("b.zip".to_string(), t(30)),
+            ("a.zip".to_string(), t(10)),
+            ("c.zip".to_string(), None),
+        ]);
+        assert_eq!(got.as_deref(), Some("b.zip"));
+    }
+
+    #[test]
+    fn newest_name_falls_back_to_arrival_order() {
+        let got = newest_name(vec![("a".to_string(), None), ("b".to_string(), None)]);
+        assert_eq!(got.as_deref(), Some("b"));
+        assert_eq!(newest_name(vec![]), None);
+    }
+
+    #[test]
+    fn reload_mid_load_keeps_pending_jump_focus() {
+        let mut p = Pane::empty(Location::Local(PathBuf::from("/")));
+        p.navigate(Location::Local(PathBuf::from("/dl")));
+        p.pending_focus = Some("new.pdf".to_string());
+        p.focus_jump = true;
+        // Watcher-driven reload lands before the first chunk arrives.
+        p.reload();
+        assert_eq!(p.pending_focus.as_deref(), Some("new.pdf"));
+        assert!(p.focus_jump);
+        p.append_chunk(vec![mk_entry("old.txt", false, Some(1)), mk_entry("new.pdf", false, Some(2))]);
+        assert_eq!(p.cursor_name().as_deref(), Some("new.pdf"));
+        assert!(p.pending_focus.is_none());
     }
 
     #[test]
