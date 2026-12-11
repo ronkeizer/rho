@@ -668,9 +668,8 @@ pub fn copy_as_task(src: Location, dst: Location) -> Task<Message> {
 
 fn run_copy_as(src: Location, dst: Location) -> Vec<(Location, Result<(), String>)> {
     let res = match (&src, &dst) {
-        (Location::Local(s), Location::Local(d)) => {
-            copy_recursive(s, d).map_err(|e| e.to_string())
-        }
+        (Location::Local(s), Location::Local(d)) => check_copy_target(s, d)
+            .and_then(|()| copy_recursive(s, d).map_err(|e| e.to_string())),
         // Same Dropbox account: copy_v2 to the exact target path.
         (
             Location::Remote { backend: sb, path: sp },
@@ -722,7 +721,8 @@ fn copy_local_to_local(
                 None => return (loc, Err("source has no file name".to_string())),
             };
             let target = dst_dir.join(name);
-            let res = copy_recursive(&src_path, &target).map_err(|e| e.to_string());
+            let res = check_copy_target(&src_path, &target)
+                .and_then(|()| copy_recursive(&src_path, &target).map_err(|e| e.to_string()));
             (loc, res)
         })
         .collect()
@@ -1437,6 +1437,34 @@ fn run_curl(args: &[&str]) -> Result<CurlResult, String> {
         });
     }
     Ok(CurlResult { status, body })
+}
+
+/// Refuse copies that would clobber or recurse into the source: `target` is
+/// the source itself (copying a file onto itself can truncate it), or lies
+/// inside a source directory (`copy_recursive` would keep copying the new
+/// copy into itself). Paths are compared after canonicalising, so symlinked
+/// routes to the same place are caught too. `target` usually doesn't exist
+/// yet, so its parent is canonicalised and the name re-joined.
+pub fn check_copy_target(src: &Path, target: &Path) -> Result<(), String> {
+    let canon_src = match std::fs::canonicalize(src) {
+        Ok(p) => p,
+        // Missing source: let copy_recursive report the real error.
+        Err(_) => return Ok(()),
+    };
+    let canon_target = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(p) => p.join(name),
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if canon_target == canon_src {
+        return Err("source and destination are the same".into());
+    }
+    if canon_src.is_dir() && canon_target.starts_with(&canon_src) {
+        return Err("can't copy a folder into itself".into());
+    }
+    Ok(())
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -2682,6 +2710,105 @@ pub fn open_in_finder(path: &Path) -> Result<(), String> {
 // Custom file actions
 // ---------------------------------------------------------------------------
 
+/// Marker printed before `$PATH` when probing the login shell, so any noise a
+/// user's `.zprofile` / `.bash_profile` writes to stdout (a motd, `echo`s) can
+/// be skipped. See [`extract_marked_path`].
+#[cfg(not(windows))]
+const LOGIN_PATH_MARKER: &str = "__RHO_LOGIN_PATH__";
+
+/// Pull the `$PATH` value out of the login-shell probe's stdout: everything
+/// after the *last* [`LOGIN_PATH_MARKER`], trimmed. `None` when the marker is
+/// missing or the value is empty.
+#[cfg(not(windows))]
+fn extract_marked_path(stdout: &str) -> Option<String> {
+    let (_, rest) = stdout.rsplit_once(LOGIN_PATH_MARKER)?;
+    let path = rest.trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The user's login-shell `PATH`, probed once via `$SHELL -l -c` and cached.
+///
+/// A GUI app launched from the Dock / Finder inherits launchd's minimal PATH
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), so tools installed by Homebrew
+/// (`/opt/homebrew/bin`) or similar aren't found by a plain `sh -c` — e.g.
+/// a `pandoc` file_action fails with `sh: pandoc: command not found`. Running
+/// the user's shell as a *login* shell sources `.zprofile` / `.profile`
+/// (where `brew shellenv` lives) without the job-control stderr noise an
+/// interactive (`-i`) shell emits when it has no tty. Background file_actions
+/// and quick_view commands still run under `sh -c`, just with this PATH set.
+/// `None` (probe failed or timed out) leaves the inherited PATH untouched.
+///
+/// The probe is bounded by [`LOGIN_PATH_PROBE_TIMEOUT`]: a login script that
+/// stalls (waiting on a network mount, a prompt, …) would otherwise block
+/// every caller on the `OnceLock` — including Quick View, whose own command
+/// timeout only starts after this returns.
+#[cfg(not(windows))]
+pub fn login_shell_path() -> Option<&'static str> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+            let probe = format!("printf '%s%s' '{}' \"$PATH\"", LOGIN_PATH_MARKER);
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args(["-l", "-c", &probe]);
+            let stdout = run_with_deadline(cmd, LOGIN_PATH_PROBE_TIMEOUT)?;
+            extract_marked_path(&stdout)
+        })
+        .as_deref()
+}
+
+/// Upper bound on the login-shell PATH probe. Normal profiles finish in well
+/// under a second; past this we give up and keep the inherited PATH.
+#[cfg(not(windows))]
+const LOGIN_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run `cmd` (stdin/stderr discarded) and return its stdout if it exits
+/// successfully within `timeout`. On expiry the child is killed and `None`
+/// returned. stdout is drained on a helper thread so a chatty child can't
+/// block on a full pipe, and the result is collected with `recv_timeout`
+/// rather than `join` so a grandchild still holding the pipe open can't hang
+/// us either.
+#[cfg(not(windows))]
+fn run_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let buf = rx.recv_timeout(remaining.max(Duration::from_millis(100))).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Run a custom file-action `command` (already placeholder-substituted) in the
 /// background, with `cwd` as the working directory. The command is a full
 /// shell line — run through `sh -c` (Unix) / `cmd /C` (Windows) so pipes,
@@ -2724,8 +2851,14 @@ fn run_file_action(command: &str, cwd: &Path) -> Result<(), String> {
         // the user's full PATH gets a login+interactive shell instead (see
         // `macos_terminal_run_apple_script`); background actions should use
         // absolute paths or `command: "$SHELL -lc '…'"` if they need it.
+        // We do, however, run with the login shell's PATH (see
+        // `login_shell_path`) so Homebrew tools resolve when rho was
+        // launched from the Dock.
         let mut c = std::process::Command::new("sh");
         c.args(["-c", command]);
+        if let Some(path) = login_shell_path() {
+            c.env("PATH", path);
+        }
         c
     };
     let output = cmd
@@ -2937,6 +3070,11 @@ async fn run_quick_view_command(command: &str, cwd: &Path, timeout: Duration) ->
     let mut cmd = {
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", command]);
+        // First call probes the login shell (blocking) — keep it off the
+        // async worker. Cached afterwards, so later cursor moves are free.
+        if let Ok(Some(path)) = tokio::task::spawn_blocking(login_shell_path).await {
+            c.env("PATH", path);
+        }
         c
     };
     let child = cmd
@@ -3671,6 +3809,59 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn extract_marked_path_skips_profile_noise() {
+        let out = format!("Welcome!\nsome motd\n{}/opt/homebrew/bin:/usr/bin\n", LOGIN_PATH_MARKER);
+        assert_eq!(
+            extract_marked_path(&out).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn extract_marked_path_rejects_missing_or_empty() {
+        assert_eq!(extract_marked_path("/usr/bin:/bin"), None);
+        assert_eq!(extract_marked_path(LOGIN_PATH_MARKER), None);
+        assert_eq!(extract_marked_path(&format!("{}  \n", LOGIN_PATH_MARKER)), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_returns_stdout_on_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        assert_eq!(run_with_deadline(cmd, Duration::from_secs(5)).as_deref(), Some("hello"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_kills_stalled_child() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let start = std::time::Instant::now();
+        assert_eq!(run_with_deadline(cmd, Duration::from_millis(200)), None);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_with_deadline_rejects_failing_command() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf partial; exit 3"]);
+        assert_eq!(run_with_deadline(cmd, Duration::from_secs(5)), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn login_shell_path_probe_returns_a_path() {
+        // Whatever the CI shell, a login shell always has *some* PATH that
+        // includes the system bin dir `sh` itself lives in.
+        let path = login_shell_path().expect("login shell PATH probe failed");
+        assert!(path.split(':').any(|d| d == "/bin" || d == "/usr/bin"), "{path}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn run_file_action_runs_in_cwd_and_reports_success() {
         // The command's working directory is `cwd`, so a relative path it
         // creates lands there — proving cwd is honored.
@@ -3778,6 +3969,45 @@ mod tests {
         assert!(dst.join("sub/b.txt").exists());
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
         assert_eq!(std::fs::read(dst.join("sub/b.txt")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn check_copy_target_rejects_same_path_and_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = tmp.path().join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        // Onto itself.
+        assert!(check_copy_target(&file, &file).is_err());
+        assert!(check_copy_target(&dir, &dir).is_err());
+        // Folder into its own subfolder (target doesn't exist yet).
+        assert!(check_copy_target(&dir, &dir.join("sub").join("a")).is_err());
+        // Ordinary copies are fine, including a sibling sharing a name prefix.
+        std::fs::create_dir_all(tmp.path().join("ab")).unwrap();
+        assert!(check_copy_target(&dir, &tmp.path().join("ab").join("a")).is_ok());
+        assert!(check_copy_target(&file, &dir.join("f.txt")).is_ok());
+    }
+
+    #[test]
+    fn check_copy_target_sees_through_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(dir.join("sub"), &link).unwrap();
+        assert!(check_copy_target(&dir, &link.join("a")).is_err());
+    }
+
+    #[test]
+    fn copy_local_to_local_refuses_folder_into_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let res = copy_local_to_local(vec![Location::Local(dir.clone())], &dir.join("sub"));
+        assert!(res[0].1.is_err());
+        assert!(!dir.join("sub").join("a").exists());
     }
 
     #[test]
@@ -4259,5 +4489,95 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("timed out"));
+    }
+}
+
+/// 64px preview drawn under the cursor during a drag-out. The full app icon
+/// is 1024px and AppKit sizes the drag image from the bitmap's pixel size,
+/// so it needs its own small asset.
+#[cfg(target_os = "macos")]
+const DRAG_ICON: &[u8] = include_bytes!("../assets/drag-icon.png");
+
+/// Start a native OS drag session carrying `paths` as file URLs, so they can
+/// be dropped into Finder, Mail, a browser upload field, etc.
+///
+/// winit can only *receive* drops, so this goes around iced: grab the raw
+/// window handle via `window::run_with_handle` (runs on the main thread) and
+/// hand it to the `drag` crate, which builds an `NSDraggingSession`. AppKit
+/// wants a mouse event to anchor the session; drag-rs synthesises a
+/// `LeftMouseDragged` at the current cursor location, so it doesn't matter
+/// that we're a frame or two past the real event by the time this runs.
+///
+/// `start_drag` returns immediately; the drop/cancel outcome arrives later on
+/// drag-rs's callback, which we forward through a oneshot into
+/// `Message::DragOutFinished`. External drop targets perform the copy
+/// themselves. For drops back onto Rho's own window we also report the drop
+/// x in window coordinates (screen x minus window x): winit gets no mouse
+/// moves during the OS drag loop, so `App::cursor_pos` is stale and can't say
+/// which pane the drop landed on. (Only x: drag-rs flips y using the display
+/// height in *pixels*, which is wrong on Retina; x is plain screen points.)
+/// Result of a native drag-out session, see [`drag_out_task`].
+#[derive(Debug, Clone, Copy)]
+pub struct DragOutcome {
+    /// `false` if the user cancelled (Esc, or released over nothing that
+    /// accepts files).
+    pub dropped: bool,
+    /// Drop point x relative to Rho's window, if the window position is known.
+    pub window_x: Option<f32>,
+}
+
+pub fn drag_out_task(paths: Vec<PathBuf>) -> Task<Message> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Mutex;
+
+        iced::window::get_oldest().then(move |id| {
+            let Some(id) = id else {
+                return Task::done(Message::DragOutFinished(Err("no window".into())));
+            };
+            let paths = paths.clone();
+            iced::window::run_with_handle(id, move |handle| {
+                let (tx, rx) = tokio::sync::oneshot::channel::<(bool, f32)>();
+                // drag-rs wants `Fn`, so the one-shot sender lives in a Mutex.
+                let tx = Mutex::new(Some(tx));
+                drag::start_drag(
+                    &handle,
+                    drag::DragItem::Files(paths),
+                    drag::Image::Raw(DRAG_ICON.to_vec()),
+                    move |result, pos| {
+                        if let Some(tx) = tx.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send((
+                                matches!(result, drag::DragResult::Dropped),
+                                pos.x as f32,
+                            ));
+                        }
+                    },
+                    drag::Options::default(),
+                )
+                .map(|()| rx)
+                .map_err(|e| e.to_string())
+            })
+            .then(move |started| match started {
+                Ok(rx) => Task::perform(async move { rx.await.ok() }, |r| r).then(move |ended| {
+                    let Some((dropped, screen_x)) = ended else {
+                        return Task::done(Message::DragOutFinished(Err(
+                            "drag session ended without result".into(),
+                        )));
+                    };
+                    iced::window::get_position(id).map(move |win_pos| {
+                        Message::DragOutFinished(Ok(DragOutcome {
+                            dropped,
+                            window_x: win_pos.map(|p| screen_x - p.x),
+                        }))
+                    })
+                }),
+                Err(e) => Task::done(Message::DragOutFinished(Err(e))),
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        Task::none()
     }
 }

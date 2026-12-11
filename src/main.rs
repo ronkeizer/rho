@@ -20,7 +20,7 @@ use config::{
 };
 use domain::{
     add_recent, available_palette_actions, build_file_choices, decide_ftp_action,
-    default_zip_filename, drop_target_side, filtered_actions, filtered_apps,
+    default_zip_filename, drag_threshold_exceeded, drop_sources_excluding_dest, internal_drop_target, drop_target_side, filtered_actions, filtered_apps,
     filtered_branches, filtered_paperless, filtered_processes, filtered_recents, filtered_servers,
     modal_scroll_target,
     sort_apps,
@@ -37,7 +37,7 @@ use domain::{
 };
 use fs_ops::{
     apps_task, compress_task, copy_as_task, copy_task, delete_task, docker_kill_task, docker_ps_task,
-    docker_shell, drop_flush_task, extract_to_temp_task, file_watch_subscription, ftp_log_subscription,
+    docker_shell, drag_out_task, drop_flush_task, extract_to_temp_task, file_watch_subscription, ftp_log_subscription,
     ftp_start_task, git_branches_task,
     git_checkout_task, kill_process_task, launch_app, loading_tasks, make_dir, make_file, move_task, rename_task,
     open_claude_code, open_folder_in_editor, open_terminal,
@@ -50,6 +50,13 @@ use fs_ops::{
 use fs_ops::open_in_finder;
 use view_modal::view_modal;
 use view_pane::{name_max_chars, scroll_id, view_pane, viewport_height_estimate};
+
+/// In-flight native drag-out, see `App::drag_out`.
+struct DragOutState {
+    source: Side,
+    paths: Vec<PathBuf>,
+    landed: bool,
+}
 
 pub(crate) const PROMPT_ID: &str = "prompt";
 /// Shared scroll id for the modal list scrollables. Only one modal is open at
@@ -144,8 +151,20 @@ pub(crate) enum Message {
     /// pane into `dest` so the user can browse the unpacked contents.
     ExtractedToTemp(PathBuf, Result<(), String>),
     Resized(Size),
-    /// Mouse moved — tracked only to know the cursor position at drop time.
+    /// Mouse moved — tracked to know the cursor position at drop time, and to
+    /// detect a drag-out gesture once a row has been pressed.
     CursorMoved(Point),
+    /// Cursor entered / left a listing row. Tracked so a left-press can arm a
+    /// drag-out on the row under it (the row `button` captures the press, so
+    /// it can't tell us itself until release).
+    RowHovered(Side, usize),
+    RowUnhovered(Side, usize),
+    /// Global left-button press / release (from `event::listen_with`, which
+    /// sees events even after a widget captured them).
+    MouseLeftPressed,
+    MouseLeftReleased,
+    /// Native drag-out session ended (see `fs_ops::DragOutcome`).
+    DragOutFinished(Result<fs_ops::DragOutcome, String>),
     /// The OS dropped an external file onto the window (one message per file).
     FileDropped(PathBuf),
     /// Debounced flush of `dropped_files`: copy the batch into the pane under
@@ -371,6 +390,19 @@ struct App {
     /// file-drop (`window::Event::FileDropped`) carries no position, so the
     /// drop is routed to the pane under the cursor via `drop_target_side`.
     cursor_pos: Point,
+    /// Listing row currently under the mouse, if any (`..` excluded).
+    hover_row: Option<(Side, usize)>,
+    /// Set on left-press over a row: (side, payload paths, press position).
+    /// The paths are resolved at press time so a listing that changes before
+    /// the threshold is crossed (streamed chunk, reload) can't swap in a
+    /// different file. A subsequent `CursorMoved` past `DRAG_THRESHOLD_PX`
+    /// starts a native drag-out; release clears it.
+    drag_arm: Option<(Side, Vec<PathBuf>, Point)>,
+    /// A native drag-out session is running from this pane with these paths.
+    /// While set, `FileDropped` is not treated as an external drop: it only
+    /// flips `landed`, and `DragOutFinished` decides (from the drop x) whether
+    /// it was a pane-to-pane copy.
+    drag_out: Option<DragOutState>,
     /// External files dropped onto the window, accumulated across the burst of
     /// per-file `FileDropped` events and copied together on the debounced
     /// `FlushDrops`. See `drop_seq`.
@@ -455,6 +487,9 @@ impl App {
             modal_row_h: None,
             quick_view: None,
             cursor_pos: Point::ORIGIN,
+            hover_row: None,
+            drag_arm: None,
+            drag_out: None,
             dropped_files: Vec::new(),
             drop_seq: 0,
             quick_view_seq: 0,
@@ -1791,6 +1826,15 @@ impl App {
                     sort_entries(&mut pane.entries, pane.sort_by, pane.sort_dir);
                     pane.recompute_visible(preserve.as_deref());
                     pane.loading = false;
+                    // A focus request that never matched (entry gone) is
+                    // stale once the listing is complete.
+                    pane.pending_focus = None;
+                    // The chunk that resolved a "jump to new file" focus
+                    // scrolled to its *unsorted* position; the sort above
+                    // moved it, so recenter on where it actually landed.
+                    if std::mem::take(&mut pane.focus_jump) {
+                        return self.scroll_to_focused(side);
+                    }
                 }
             }
             Message::GitInfoLoaded(side, generation, info) => {
@@ -1838,8 +1882,89 @@ impl App {
             }
             Message::CursorMoved(pos) => {
                 self.cursor_pos = pos;
+                let exceeded = self.drag_arm.as_ref().is_some_and(|(_, _, origin)| {
+                    drag_threshold_exceeded((origin.x, origin.y), (pos.x, pos.y))
+                });
+                if exceeded {
+                    if let Some((side, paths, _)) = self.drag_arm.take() {
+                        // drag_out_task is a no-op off macOS; never leave
+                        // drag_out set there or external drops get ignored.
+                        if cfg!(target_os = "macos") {
+                            self.drag_out = Some(DragOutState {
+                                source: side,
+                                paths: paths.clone(),
+                                landed: false,
+                            });
+                            return drag_out_task(paths);
+                        }
+                    }
+                }
+            }
+            Message::RowHovered(side, row) => {
+                self.hover_row = Some((side, row));
+            }
+            Message::RowUnhovered(side, row) => {
+                // Enter of the next row and exit of the previous one land in
+                // the same event pass in either order; only clear our own.
+                if self.hover_row == Some((side, row)) {
+                    self.hover_row = None;
+                }
+            }
+            Message::MouseLeftPressed => {
+                self.drag_arm = match (self.prompt.is_none(), self.hover_row) {
+                    (true, Some((side, row))) => {
+                        let paths = self.pane(side).drag_payload(row);
+                        (!paths.is_empty()).then_some((side, paths, self.cursor_pos))
+                    }
+                    _ => None,
+                };
+            }
+            Message::MouseLeftReleased => {
+                self.drag_arm = None;
+            }
+            Message::DragOutFinished(result) => {
+                // AppKit swallowed the mouse-up, so make sure nothing stays armed.
+                self.drag_arm = None;
+                let Some(state) = self.drag_out.take() else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(outcome) => {
+                        let target = internal_drop_target(
+                            state.source,
+                            state.landed,
+                            outcome.dropped,
+                            outcome.window_x,
+                            self.window_size.width,
+                        );
+                        if let Some(target) = target {
+                            match self.pane(target).location.clone() {
+                                Location::Local(dir) => {
+                                    let dest = Location::Local(dir);
+                                    let srcs: Vec<Location> =
+                                        state.paths.into_iter().map(Location::Local).collect();
+                                    self.copy_in_progress = Some((srcs.len(), dest.clone()));
+                                    self.last_error = None;
+                                    return copy_task(srcs, dest);
+                                }
+                                Location::Remote { .. } => {
+                                    self.last_error =
+                                        Some("Can't drop files onto a remote pane yet".into());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.last_error = Some(format!("Drag failed: {e}")),
+                }
             }
             Message::FileDropped(path) => {
+                // Our own drag-out landing back on the window: the files are
+                // already known, and cursor_pos is stale (no mouse moves during
+                // the OS drag loop). DragOutFinished routes it instead.
+                if let Some(state) = self.drag_out.as_mut() {
+                    state.landed = true;
+                    return Task::none();
+                }
                 self.dropped_files.push(path);
                 self.drop_seq = self.drop_seq.wrapping_add(1);
                 return drop_flush_task(self.drop_seq);
@@ -1857,6 +1982,13 @@ impl App {
                 let side = drop_target_side(self.cursor_pos.x, self.window_size.width);
                 match self.pane(side).location.clone() {
                     Location::Local(dir) => {
+                        // Dropping a file back onto the folder it lives in
+                        // (e.g. a drag-out from this pane released over the
+                        // window) is a no-op, not a copy-onto-itself.
+                        let files = drop_sources_excluding_dest(files, &dir);
+                        if files.is_empty() {
+                            return Task::none();
+                        }
                         let dest = Location::Local(dir);
                         let srcs: Vec<Location> =
                             files.into_iter().map(Location::Local).collect();
@@ -1965,13 +2097,22 @@ impl App {
             }
             Message::NewFilesPickSide(side) => {
                 if let Some(Prompt::NewFiles { folder, files, .. }) = self.prompt.take() {
+                    let folder_path = folder.clone();
                     let task = self.navigate(side, Location::Local(folder));
-                    // The watcher accumulates names in arrival order within a
-                    // burst, so `.last()` is the most-recently-added file.
-                    // navigate() just cleared pending_focus; set it after.
+                    // Focus the newest file by mtime (arrival order breaks
+                    // ties). navigate() just cleared pending_focus; set it after.
                     // focus_jump = true so the cursor recenters on the new
                     // file (a reload, by contrast, leaves it false).
-                    if let Some(latest) = files.last().cloned() {
+                    let candidates = files
+                        .into_iter()
+                        .map(|name| {
+                            let mtime = std::fs::metadata(folder_path.join(&name))
+                                .and_then(|m| m.modified())
+                                .ok();
+                            (name, mtime)
+                        })
+                        .collect();
+                    if let Some(latest) = domain::newest_name(candidates) {
                         let pane = self.pane_mut(side);
                         pane.pending_focus = Some(latest);
                         pane.focus_jump = true;
@@ -3169,6 +3310,12 @@ impl App {
                 }
                 iced::Event::Window(window::Event::FileDropped(path)) => {
                     Some(Message::FileDropped(path))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                    Some(Message::MouseLeftPressed)
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                    Some(Message::MouseLeftReleased)
                 }
                 _ => None,
             });

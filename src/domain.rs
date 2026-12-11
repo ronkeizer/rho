@@ -217,6 +217,47 @@ impl Side {
     }
 }
 
+/// Drop sources minus any that already live directly in `dest_dir`. Dropping
+/// a file onto its own folder — notably a drag-out from a Rho pane released
+/// back over that same pane — should be a no-op rather than a copy onto
+/// itself.
+pub fn drop_sources_excluding_dest(files: Vec<PathBuf>, dest_dir: &Path) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|f| f.parent() != Some(dest_dir))
+        .collect()
+}
+
+/// Where a Rho-to-Rho drag-out should copy to, if anywhere. `landed` = the
+/// window received the drop (a `FileDropped` arrived during the session);
+/// `window_x` = drop x in window coordinates. Returns the *other* pane when
+/// the drop landed on it; `None` for drops outside the window, onto the
+/// source pane itself (a no-op), or when the drop position is unknown.
+pub fn internal_drop_target(
+    source: Side,
+    landed: bool,
+    dropped: bool,
+    window_x: Option<f32>,
+    window_width: f32,
+) -> Option<Side> {
+    if !landed || !dropped {
+        return None;
+    }
+    let target = drop_target_side(window_x?, window_width);
+    (target != source).then_some(target)
+}
+
+/// Minimum cursor travel (logical px) between mouse-down on a row and a
+/// mouse-move before it counts as a drag rather than a sloppy click.
+pub const DRAG_THRESHOLD_PX: f32 = 5.0;
+
+/// Whether the cursor has moved far enough from `origin` to start a drag.
+pub fn drag_threshold_exceeded(origin: (f32, f32), pos: (f32, f32)) -> bool {
+    let dx = pos.0 - origin.0;
+    let dy = pos.1 - origin.1;
+    dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX
+}
+
 /// Which pane an OS file-drop lands in, given the cursor's window-space x and
 /// the window width. Left half → `Left`; the right half and the exact midpoint
 /// → `Right`. iced's `FileDropped` event carries no position, so the drop is
@@ -770,6 +811,18 @@ pub fn merge_pending_new_files(
     } else {
         pending.push_back((folder, files));
     }
+}
+
+/// Pick the most recently modified name from `(name, mtime)` candidates —
+/// the file the NewFiles modal should focus when it opens a folder. Missing
+/// mtimes lose to known ones; ties (and an all-unknown list) go to the later
+/// entry, i.e. the watcher's arrival order.
+pub fn newest_name(candidates: Vec<(String, Option<SystemTime>)>) -> Option<String> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .max_by_key(|(i, (_, mtime))| (*mtime, *i))
+        .map(|(_, (name, _))| name)
 }
 
 /// Connection details for a running in-app FTP server. Built by
@@ -2170,9 +2223,19 @@ impl Pane {
     /// jump). Used by the folder watcher to refresh after an external change
     /// without disrupting what the user was doing. If the cursor's entry is
     /// gone the cursor falls back to the top.
+    ///
+    /// A reload that lands while a previous load is still streaming inherits
+    /// that load's focus request instead of replacing it: mid-load the cursor
+    /// is usually still on `..`, so re-reading it would silently drop a
+    /// "jump to the new file" request (e.g. a download that keeps touching
+    /// `~/Downloads` right after the NewFiles modal navigated there).
     pub fn reload(&mut self) -> u64 {
-        self.pending_focus = self.cursor_name();
-        self.focus_jump = false;
+        if self.loading {
+            self.pending_focus = self.pending_focus.take().or_else(|| self.cursor_name());
+        } else {
+            self.pending_focus = self.cursor_name();
+            self.focus_jump = false;
+        }
         self.entries.clear();
         self.visible_indices.clear();
         self.selected = 0;
@@ -2355,6 +2418,23 @@ impl Pane {
             .collect()
     }
 
+    /// Paths to hand to a native drag-out session when the user starts
+    /// dragging from `row_index` (visible row space). Mirrors Finder: if the
+    /// pressed row is part of the marked set, the whole set is dragged;
+    /// otherwise just that row. The `..` row and remote panes yield nothing
+    /// (the OS can only drag local file URLs).
+    pub fn drag_payload(&self, row_index: usize) -> Vec<PathBuf> {
+        if !self.location.is_local() || row_index == 0 {
+            return Vec::new();
+        }
+        if self.marked.contains(&row_index) {
+            return self.marked_paths();
+        }
+        self.entry_at(row_index)
+            .map(|e| vec![self.path().join(&e.name)])
+            .unwrap_or_default()
+    }
+
     /// Backend-aware sibling of [`marked_paths`]: returns each marked
     /// entry as a full [`Location`], preserving the pane's backend.
     /// Use this anywhere the I/O dispatch needs to know whether the
@@ -2500,6 +2580,39 @@ mod tests {
         );
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1, vec!["a.zip".to_string(), "b.zip".to_string()]);
+    }
+
+    #[test]
+    fn newest_name_picks_latest_mtime() {
+        let t = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let got = newest_name(vec![
+            ("b.zip".to_string(), t(30)),
+            ("a.zip".to_string(), t(10)),
+            ("c.zip".to_string(), None),
+        ]);
+        assert_eq!(got.as_deref(), Some("b.zip"));
+    }
+
+    #[test]
+    fn newest_name_falls_back_to_arrival_order() {
+        let got = newest_name(vec![("a".to_string(), None), ("b".to_string(), None)]);
+        assert_eq!(got.as_deref(), Some("b"));
+        assert_eq!(newest_name(vec![]), None);
+    }
+
+    #[test]
+    fn reload_mid_load_keeps_pending_jump_focus() {
+        let mut p = Pane::empty(Location::Local(PathBuf::from("/")));
+        p.navigate(Location::Local(PathBuf::from("/dl")));
+        p.pending_focus = Some("new.pdf".to_string());
+        p.focus_jump = true;
+        // Watcher-driven reload lands before the first chunk arrives.
+        p.reload();
+        assert_eq!(p.pending_focus.as_deref(), Some("new.pdf"));
+        assert!(p.focus_jump);
+        p.append_chunk(vec![mk_entry("old.txt", false, Some(1)), mk_entry("new.pdf", false, Some(2))]);
+        assert_eq!(p.cursor_name().as_deref(), Some("new.pdf"));
+        assert!(p.pending_focus.is_none());
     }
 
     #[test]
@@ -3554,6 +3667,73 @@ this is not an ls line
         let mut p = alpha_pane();
         p.move_to(0, false);
         assert!(p.marked_paths().is_empty());
+    }
+
+    #[test]
+    fn drag_payload_unmarked_row_drags_just_that_row() {
+        let mut p = alpha_pane();
+        p.move_to(1, false); // alpha marked
+        let paths = p.drag_payload(3); // beta, not marked
+        assert_eq!(paths, vec![PathBuf::from("/p").join("beta")]);
+    }
+
+    #[test]
+    fn drag_payload_marked_row_drags_whole_selection() {
+        let mut p = alpha_pane();
+        p.move_to(1, false);
+        p.move_to(3, true); // alpha, alphabet, beta
+        let paths = p.drag_payload(2);
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths, p.marked_paths());
+    }
+
+    #[test]
+    fn drag_payload_dotdot_and_out_of_range_are_empty() {
+        let p = alpha_pane();
+        assert!(p.drag_payload(0).is_empty());
+        assert!(p.drag_payload(99).is_empty());
+    }
+
+    #[test]
+    fn drag_payload_remote_pane_is_empty() {
+        let mut p = Pane::empty(Location::Remote {
+            backend: BackendId::new("alice.dev"),
+            path: PathBuf::from("/var/log"),
+        });
+        p.append_chunk(vec![mk_entry("syslog", false, Some(10))]);
+        p.recompute_visible(None);
+        assert!(p.drag_payload(1).is_empty());
+    }
+
+    #[test]
+    fn drop_sources_excluding_dest_drops_same_dir_files() {
+        let files = vec![
+            PathBuf::from("/a/x.txt"),
+            PathBuf::from("/b/y.txt"),
+            PathBuf::from("/a/sub/z.txt"),
+        ];
+        let kept = drop_sources_excluding_dest(files, Path::new("/a"));
+        assert_eq!(kept, vec![PathBuf::from("/b/y.txt"), PathBuf::from("/a/sub/z.txt")]);
+    }
+
+    #[test]
+    fn internal_drop_target_picks_other_pane_only() {
+        // Left → dropped on right half: copy to Right.
+        assert_eq!(internal_drop_target(Side::Left, true, true, Some(800.0), 1000.0), Some(Side::Right));
+        assert_eq!(internal_drop_target(Side::Right, true, true, Some(100.0), 1000.0), Some(Side::Left));
+        // Dropped back on the source pane: no-op.
+        assert_eq!(internal_drop_target(Side::Left, true, true, Some(100.0), 1000.0), None);
+        // Dropped elsewhere (Finder), cancelled, or position unknown: nothing.
+        assert_eq!(internal_drop_target(Side::Left, false, true, Some(800.0), 1000.0), None);
+        assert_eq!(internal_drop_target(Side::Left, true, false, Some(800.0), 1000.0), None);
+        assert_eq!(internal_drop_target(Side::Left, true, true, None, 1000.0), None);
+    }
+
+    #[test]
+    fn drag_threshold_ignores_small_jitter() {
+        assert!(!drag_threshold_exceeded((10.0, 10.0), (12.0, 13.0)));
+        assert!(drag_threshold_exceeded((10.0, 10.0), (15.0, 10.0)));
+        assert!(drag_threshold_exceeded((10.0, 10.0), (6.0, 6.0)));
     }
 
     #[test]

@@ -32,6 +32,7 @@ its default.
 | `layout.header_font_size` | int | `11` | Used for column headers, the git info bar, the filter bar, and the bottom status bar. |
 | `layout.size_column_px` | float | `80.0` | Width of the Size column. |
 | `layout.modified_column_px` | float | `140.0` | Width of the Modified column. |
+| `layout.modified_font_size` | int | `row_font_size - 2` | Font size of the Modified column (dates). |
 | `layout.mono_glyph_px` | float | `7.5` | Approximate width of a monospace glyph. Used to estimate how many characters fit in the Name column before ellipsizing. |
 | `theme.stripe` | string `#rrggbb` | _(theme-derived)_ | Zebra stripe color for odd rows (in the panes and the Processes list). Omit to fall back to a derived theme blend. |
 | `theme.cursor` | string `#rrggbb` | _(theme-derived)_ | Selection cursor color. Omit to use the iced theme's primary-strong color. |
@@ -186,6 +187,8 @@ filename and de-duplicating on collision). Both fields are hot-reloaded.
 Each entry in `watch_folders` is watched non-recursively (so files appearing
 in subdirectories are ignored). When new files land in a watched folder, the
 app shows a modal asking whether to switch one of the panes to that folder.
+Picking a pane opens the folder with the cursor on the new file (the most
+recently modified one, if several arrived) and scrolls it into view.
 
 - `~/` is expanded against `$HOME`.
 - Paths that don't exist at startup are skipped with a warning to stderr.
@@ -240,10 +243,26 @@ sourced first and `PATH` additions — Homebrew, `~/bin`, custom tools — resol
 just like they do in a normal terminal. rho itself is a GUI process that
 inherits only the system `path_helper` `PATH`, so a binary found by an
 interactive shell but not `/usr/bin:/bin` still works there. `terminal: false`
-(background) commands run non-interactively via `sh -c` and get **only** that
-GUI `PATH` — use absolute paths, or wrap the command yourself
-(`$SHELL -lc '…'`), if a background action needs a tool outside the system
-paths.
+(background) commands — and `quick_view` commands — run non-interactively via
+`sh -c`, but with the `PATH` of your **login** shell (probed once per session
+via `$SHELL -l`, so `~/.zprofile` / `~/.profile` additions such as
+`brew shellenv` apply; if the probe takes longer than 3 s it's abandoned and
+the inherited `PATH` is used). `PATH` additions made only in `~/.zshrc` (interactive
+config) are *not* picked up there — move them to `~/.zprofile`, use absolute
+paths, or wrap the command yourself (`$SHELL -lic '…'`).
+
+Example — convert Markdown to PDF or HTML with pandoc (with no LaTeX
+installed, point `--pdf-engine` at an engine you do have, e.g. `typst`):
+
+```yaml
+file_actions:
+  - pattern: "*.md"
+    label: "Convert to PDF (pandoc)"
+    command: "pandoc --pdf-engine=typst -o {stem}.pdf {file}"
+  - pattern: "*.md"
+    label: "Convert to HTML (pandoc)"
+    command: "pandoc -s --embed-resources -o {stem}.html {file}"
+```
 
 With **multiple files selected** (Shift- or ⌘-click — see
 [Keybindings](./keybindings.md)), the chooser still opens against the cursor
@@ -415,6 +434,7 @@ layout:
   size_column_px: 80.0
   modified_column_px: 140.0
   mono_glyph_px: 7.5
+  # modified_font_size: 11   # defaults to row_font_size - 2
 # Optional color overrides (#rrggbb). Comment out a field to derive it from theme.
 theme:
   folder: "#6db4ff"

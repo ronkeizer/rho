@@ -39,6 +39,7 @@ With nothing else selected, the mark is just the cursor row.
 | Double-click | Activate the row — same as `Enter`: a folder is entered, a file opens the file-action chooser (a `.zip` extracts). Only a plain double-click counts; `⌘`/`Shift` clicks are selection gestures. |
 | `Shift + Click` | Extend the contiguous range from the anchor |
 | `⌘ + Click` | Toggle the clicked row in/out of the selection, leaving the rest untouched |
+| Drag a row | Drag files out of Rho (macOS): drops into Finder, Mail, upload fields, etc. as a copy. Dragging a selected row carries the whole selection; an unselected row drags just itself. Dropping on the other pane copies there; dropping back on the same pane does nothing. |
 
 ## File actions
 
