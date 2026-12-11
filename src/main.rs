@@ -1826,6 +1826,15 @@ impl App {
                     sort_entries(&mut pane.entries, pane.sort_by, pane.sort_dir);
                     pane.recompute_visible(preserve.as_deref());
                     pane.loading = false;
+                    // A focus request that never matched (entry gone) is
+                    // stale once the listing is complete.
+                    pane.pending_focus = None;
+                    // The chunk that resolved a "jump to new file" focus
+                    // scrolled to its *unsorted* position; the sort above
+                    // moved it, so recenter on where it actually landed.
+                    if std::mem::take(&mut pane.focus_jump) {
+                        return self.scroll_to_focused(side);
+                    }
                 }
             }
             Message::GitInfoLoaded(side, generation, info) => {
@@ -2088,13 +2097,22 @@ impl App {
             }
             Message::NewFilesPickSide(side) => {
                 if let Some(Prompt::NewFiles { folder, files, .. }) = self.prompt.take() {
+                    let folder_path = folder.clone();
                     let task = self.navigate(side, Location::Local(folder));
-                    // The watcher accumulates names in arrival order within a
-                    // burst, so `.last()` is the most-recently-added file.
-                    // navigate() just cleared pending_focus; set it after.
+                    // Focus the newest file by mtime (arrival order breaks
+                    // ties). navigate() just cleared pending_focus; set it after.
                     // focus_jump = true so the cursor recenters on the new
                     // file (a reload, by contrast, leaves it false).
-                    if let Some(latest) = files.last().cloned() {
+                    let candidates = files
+                        .into_iter()
+                        .map(|name| {
+                            let mtime = std::fs::metadata(folder_path.join(&name))
+                                .and_then(|m| m.modified())
+                                .ok();
+                            (name, mtime)
+                        })
+                        .collect();
+                    if let Some(latest) = domain::newest_name(candidates) {
                         let pane = self.pane_mut(side);
                         pane.pending_focus = Some(latest);
                         pane.focus_jump = true;

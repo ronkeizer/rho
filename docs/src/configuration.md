@@ -187,6 +187,8 @@ filename and de-duplicating on collision). Both fields are hot-reloaded.
 Each entry in `watch_folders` is watched non-recursively (so files appearing
 in subdirectories are ignored). When new files land in a watched folder, the
 app shows a modal asking whether to switch one of the panes to that folder.
+Picking a pane opens the folder with the cursor on the new file (the most
+recently modified one, if several arrived) and scrolls it into view.
 
 - `~/` is expanded against `$HOME`.
 - Paths that don't exist at startup are skipped with a warning to stderr.
