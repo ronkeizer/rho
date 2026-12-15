@@ -236,15 +236,17 @@ both is ignored.
 - Before acting, rho waits until the file's size and modification time have
   stayed the same for 2 seconds, so a program still writing to the file
   isn't interrupted. It gives up after 30 minutes.
-- Moves across volumes copy to a hidden temp file first (keeping Finder tags
-  and other extended attributes) and only delete the original if it didn't
-  change during the copy.
+- Moves across volumes copy to a hidden temp file first and only delete the
+  original if it didn't change during the copy. On macOS the copy keeps
+  Finder tags and other extended attributes. On Linux it doesn't.
 - Zero-byte files are skipped. Firefox creates the final name empty before
   the download finishes, and the finishing rename triggers the rule then.
 - Only regular files are handled. Directories and symlinks are left alone.
   With `confirm: true`, a file replaced under the same name while the modal
   is open is left alone too (macOS / Linux). Files arriving while the
   modal is open go into the next modal, so **Apply** only runs what's listed.
+  That next modal opens with **Skip** focused, so a held `Enter` can't
+  approve it unseen.
 - A `move_to` pointing at the folder the file is already in (also through a
   symlink) does nothing. A file a rule moves into another watched folder
   isn't run through the rules again there, so two rules can't bounce it

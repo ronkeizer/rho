@@ -3099,9 +3099,12 @@ impl App {
             return;
         }
         if !self.pending_rule_confirms.is_empty() {
+            // Queued batches open on Skip: this can pop up right after the
+            // previous Apply, and a held / repeated Enter mustn't approve a
+            // batch the user hasn't read.
             self.prompt = Some(Prompt::ConfirmWatchRules {
                 jobs: std::mem::take(&mut self.pending_rule_confirms),
-                focus: DeleteFocus::Confirm,
+                focus: DeleteFocus::Cancel,
             });
             return;
         }
