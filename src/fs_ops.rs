@@ -275,9 +275,13 @@ pub fn file_watch_subscription(folders: Vec<PathBuf>) -> Subscription<Message> {
                             continue;
                         }
                         for path in event.paths {
+                            // Non-UTF-8 names are skipped: a lossy
+                            // conversion wouldn't round-trip, so the modal /
+                            // watch rules would act on the wrong path.
                             let Some(name) = path
                                 .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
+                                .and_then(|n| n.to_str())
+                                .map(str::to_owned)
                             else {
                                 continue;
                             };
@@ -2883,6 +2887,306 @@ fn run_file_action(command: &str, cwd: &Path) -> Result<(), String> {
     }
 }
 
+/// Run one matched `watch_rules` job (see
+/// [`crate::domain::plan_watch_rules`]) and report via
+/// [`Message::WatchRuleApplied`]. One task per file, so a slow-to-settle
+/// download doesn't hold up the others. The settle wait is async (a tokio
+/// sleep, not a parked blocking thread), so quitting rho doesn't have to wait
+/// for it.
+pub fn watch_rules_task(job: crate::domain::RuleJob) -> Task<Message> {
+    Task::perform(
+        async move {
+            let res = run_rule_job(
+                &job,
+                Duration::from_millis(500),
+                RULE_QUIET_SAMPLES,
+                Duration::from_secs(30 * 60),
+            )
+            .await;
+            (job, res)
+        },
+        |(job, res)| Message::WatchRuleApplied(job, res),
+    )
+}
+
+/// How many consecutive unchanged samples (at the poll interval) count as
+/// "done writing". 4 × 500ms = the file must sit still for 2s, so a short
+/// network stall isn't mistaken for completion.
+const RULE_QUIET_SAMPLES: u32 = 4;
+
+/// Wait for `job.src` to settle, then run [`apply_rule_job`] on a blocking
+/// thread.
+pub async fn run_rule_job(
+    job: &crate::domain::RuleJob,
+    poll: Duration,
+    quiet_samples: u32,
+    max_wait: Duration,
+) -> Result<crate::domain::RuleOutcome, String> {
+    wait_until_stable(&job.src, poll, quiet_samples, max_wait)
+        .await
+        .map_err(|e| format!("{}: {}", job.file_name(), e))?;
+    let job = job.clone();
+    tokio::task::spawn_blocking(move || apply_rule_job(&job))
+        .await
+        .unwrap_or_else(|e| Err(format!("watch rule task panicked: {}", e)))
+}
+
+/// `(dev, inode)` of `path` without following symlinks. `None` off Unix or
+/// when the path can't be stat'ed.
+pub fn file_id(path: &Path) -> Option<crate::domain::FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Metadata of `path` if it's a regular file (symlinks are not followed and
+/// rejected).
+fn regular_file_meta(path: &Path) -> Result<std::fs::Metadata, String> {
+    let m = std::fs::symlink_metadata(path).map_err(|_| "no longer exists".to_string())?;
+    if !m.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(m)
+}
+
+/// What "unchanged" means for a settle check / a copy-in-progress check.
+fn change_key(path: &Path, m: &std::fs::Metadata) -> (u64, Option<std::time::SystemTime>, Option<crate::domain::FileId>) {
+    (m.len(), m.modified().ok(), file_id(path))
+}
+
+/// Poll `path` every `poll` until its size, mtime and identity are unchanged
+/// for `quiet_samples` consecutive samples, so a producer still writing
+/// straight to the final name (curl, scripts) isn't caught mid-write. Gives
+/// up after `max`. Rejects anything that isn't a regular file.
+async fn wait_until_stable(
+    path: &Path,
+    poll: Duration,
+    quiet_samples: u32,
+    max: Duration,
+) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut prev = change_key(path, &regular_file_meta(path)?);
+    let mut quiet = 0;
+    loop {
+        tokio::time::sleep(poll).await;
+        let cur = change_key(path, &regular_file_meta(path)?);
+        if cur == prev {
+            quiet += 1;
+            if quiet >= quiet_samples {
+                return Ok(());
+            }
+        } else {
+            quiet = 0;
+            prev = cur;
+        }
+        if start.elapsed() >= max {
+            return Err("still being written; gave up waiting".into());
+        }
+    }
+}
+
+/// Blocking body for one (already settled) rule job: re-check the file, then
+/// move it or run the command.
+///
+/// - Zero-byte files are skipped (Firefox creates the final name empty
+///   before the download lands; the completing rename fires a fresh event).
+/// - A `move_to` that resolves to the file's own folder (symlink aliases
+///   included) is a no-op.
+/// - A move creates the target directory and never overwrites — see
+///   [`move_file_no_clobber`].
+/// - Commands are refused on Windows: placeholder values are POSIX-quoted,
+///   which `cmd /C` doesn't honour, and rules run without a human looking.
+pub fn apply_rule_job(job: &crate::domain::RuleJob) -> Result<crate::domain::RuleOutcome, String> {
+    use crate::domain::{RuleAction, RuleOutcome};
+    let name = job.file_name();
+    let meta = regular_file_meta(&job.src).map_err(|e| format!("{}: {}", name, e))?;
+    if let Some(expected) = job.expect_id {
+        if file_id(&job.src) != Some(expected) {
+            return Err(format!("{}: file was replaced; not touching it", name));
+        }
+    }
+    if meta.len() == 0 {
+        return Ok(RuleOutcome::Skipped("empty file".into()));
+    }
+    match &job.action {
+        RuleAction::MoveTo(dir) => {
+            let src_dir = job.src.parent().unwrap_or(Path::new("."));
+            let same = src_dir == dir.as_path()
+                || matches!(
+                    (std::fs::canonicalize(src_dir), std::fs::canonicalize(dir)),
+                    (Ok(a), Ok(b)) if a == b
+                );
+            if same {
+                return Ok(RuleOutcome::Skipped("already in target folder".into()));
+            }
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("{}: can't create {}: {}", name, dir.display(), e))?;
+            let file_name = job.src.file_name().ok_or_else(|| format!("{}: no file name", name))?;
+            move_file_no_clobber(&job.src, dir, &file_name.to_string_lossy())
+                .map(RuleOutcome::Moved)
+                .map_err(|e| format!("{} → {}: {}", name, dir.display(), e))
+        }
+        RuleAction::Command(cmd) => {
+            #[cfg(windows)]
+            {
+                let _ = cmd;
+                Err(format!("{}: command rules aren't supported on Windows yet", name))
+            }
+            #[cfg(not(windows))]
+            {
+                let cwd = job.src.parent().unwrap_or(&job.src);
+                run_file_action(cmd, cwd)
+                    .map(|()| RuleOutcome::Ran)
+                    .map_err(|e| format!("{}: {}", name, e))
+            }
+        }
+    }
+}
+
+/// `name`, or `name (n)` keeping the extension, for `n >= 1`.
+fn numbered_name(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    match path.extension() {
+        Some(ext) => format!("{} ({}).{}", stem, n, ext.to_string_lossy()),
+        None => format!("{} ({})", stem, n),
+    }
+}
+
+/// Hard-link `from` to the first free `dir/name`, `dir/name (1)`, … and
+/// return that path. A hard link fails with `AlreadyExists` if anything —
+/// even a dangling symlink — holds the name, so the claim is atomic. Other
+/// errors (cross-device, no hard-link support) are returned as-is.
+fn link_no_clobber(from: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 0..10_000 {
+        let dest = dir.join(numbered_name(name, n));
+        match std::fs::hard_link(from, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+/// Move the regular file `src` into `dir` as `name`, or `name (1)`,
+/// `name (2)`, … — never replacing anything. Returns the final path.
+///
+/// Same volume: hard-link then unlink `src` (a writer still holding the file
+/// open keeps writing to the same inode, now at the destination).
+///
+/// Cross-volume: copy (with `std::fs::copy`, which keeps xattrs / Finder tags
+/// on macOS) to a hidden temp name in `dir` that the watcher ignores, check
+/// that `src` didn't change during the copy, then publish it under the final
+/// name with the same atomic hard-link claim. `src` is unlinked only if it's
+/// still the file we copied; a replacement swapped in meanwhile is left alone.
+pub fn move_file_no_clobber(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    match link_no_clobber(src, dir, name) {
+        Ok(dest) => {
+            // If the source was swapped out between the link and now, the
+            // destination already holds the file we meant to move; leave the
+            // replacement where it is.
+            if file_id(src).is_some() && file_id(src) != file_id(&dest) {
+                return Ok(dest);
+            }
+            if let Err(e) = std::fs::remove_file(src) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
+            Ok(dest)
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => Err(e),
+        Err(_) => copy_then_publish(src, dir, name), // cross-device / unsupported
+    }
+}
+
+/// Cross-volume half of [`move_file_no_clobber`]: verified copy to a hidden
+/// temp name, atomic publish, then unlink `src` if it's still the same file.
+fn copy_then_publish(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before_key = change_key(src, &std::fs::symlink_metadata(src)?);
+    // Exclusively reserve the staging file (hidden, so the watcher ignores
+    // it), so concurrent jobs never share one.
+    let tmp = loop {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = dir.join(format!(".rho-move-{}-{}.tmp", std::process::id(), seq));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => break p,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let cleanup = |e: Error| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    std::fs::copy(src, &tmp).map_err(cleanup)?;
+    let unchanged = || {
+        std::fs::symlink_metadata(src)
+            .map(|m| change_key(src, &m) == before_key)
+            .unwrap_or(false)
+    };
+    if !unchanged() {
+        return Err(cleanup(Error::other("source changed while copying; left in place")));
+    }
+    let dest = match link_no_clobber(&tmp, dir, name) {
+        Ok(dest) => {
+            let _ = std::fs::remove_file(&tmp);
+            dest
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(cleanup(e)),
+        // Destination filesystem without hard links (exFAT, …): claim the
+        // final name with an exclusive create, then rename the staged copy
+        // over our own placeholder — still never over someone else's file.
+        Err(_) => {
+            let dest = create_new_numbered(dir, name).map_err(cleanup)?;
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(cleanup(e));
+            }
+            dest
+        }
+    };
+    // Re-check right before unlinking: if a writer touched or replaced the
+    // source meanwhile, keep it rather than lose the newer data.
+    if !unchanged() {
+        return Err(Error::other(format!(
+            "source changed during the move; copied to {} and left the original in place",
+            dest.display()
+        )));
+    }
+    std::fs::remove_file(src)?;
+    Ok(dest)
+}
+
+/// Exclusively create an empty `dir/name`, `dir/name (1)`, … and return it.
+fn create_new_numbered(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 0..10_000 {
+        let dest = dir.join(numbered_name(name, n));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
 /// Run a custom file-action `command` in a new terminal window, with `cwd` as
 /// the working directory. Used for actions flagged `terminal: true` — long or
 /// interactive commands whose output the user wants to see. Fire-and-forget
@@ -4085,6 +4389,227 @@ mod tests {
         let missing = dir.path().join("nope");
         let dst = dir.path().join("dst");
         assert!(move_path(&missing, &dst).is_err());
+    }
+
+    fn rule_job(src: PathBuf, action: crate::domain::RuleAction) -> crate::domain::RuleJob {
+        crate::domain::RuleJob { src, action, expect_id: None }
+    }
+
+    fn apply_fast(job: &crate::domain::RuleJob) -> Result<crate::domain::RuleOutcome, String> {
+        apply_rule_job(job)
+    }
+
+    #[test]
+    fn apply_rule_job_moves_into_new_dir_without_overwriting() {
+        use crate::domain::{RuleAction, RuleOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("deep/Saved");
+        let run = |content: &str| {
+            let src = dir.path().join("book.epub");
+            std::fs::write(&src, content).unwrap();
+            let out = apply_fast(&rule_job(src.clone(), RuleAction::MoveTo(dest.clone()))).unwrap();
+            assert!(!src.exists());
+            out
+        };
+        assert_eq!(run("first"), RuleOutcome::Moved(dest.join("book.epub")));
+        assert_eq!(run("second"), RuleOutcome::Moved(dest.join("book (1).epub")));
+        assert_eq!(std::fs::read_to_string(dest.join("book.epub")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(dest.join("book (1).epub")).unwrap(), "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_file_no_clobber_treats_dangling_symlink_as_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", out.join("a.txt")).unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "x").unwrap();
+        let dest = move_file_no_clobber(&src, &out, "a.txt").unwrap();
+        assert_eq!(dest, out.join("a (1).txt"));
+        assert!(std::fs::symlink_metadata(out.join("a.txt")).unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rule_job_same_folder_via_symlink_alias_is_noop() {
+        use crate::domain::{RuleAction, RuleOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let src = real.join("a.epub");
+        std::fs::write(&src, "x").unwrap();
+        let out = apply_fast(&rule_job(src.clone(), RuleAction::MoveTo(alias))).unwrap();
+        assert!(matches!(out, RuleOutcome::Skipped(_)));
+        assert!(src.exists());
+        assert!(!real.join("a (1).epub").exists());
+    }
+
+    #[test]
+    fn copy_then_publish_moves_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.txt"), "old").unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "new").unwrap();
+        let dest = copy_then_publish(&src, &out, "a.txt").unwrap();
+        assert_eq!(dest, out.join("a (1).txt"));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        assert!(!src.exists());
+        // No temp file left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".rho-move-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn create_new_numbered_skips_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let p = create_new_numbered(dir.path(), "a.txt").unwrap();
+        assert_eq!(p, dir.path().join("a (1).txt"));
+        let p2 = create_new_numbered(dir.path(), "a.txt").unwrap();
+        assert_eq!(p2, dir.path().join("a (2).txt"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+    }
+
+    #[test]
+    fn numbered_name_keeps_extension() {
+        assert_eq!(numbered_name("a.epub", 0), "a.epub");
+        assert_eq!(numbered_name("a.epub", 2), "a (2).epub");
+        assert_eq!(numbered_name("README", 1), "README (1)");
+    }
+
+    #[test]
+    fn apply_rule_job_missing_source_errors() {
+        use crate::domain::RuleAction;
+        let dir = tempfile::tempdir().unwrap();
+        let job = rule_job(dir.path().join("gone.epub"), RuleAction::MoveTo(dir.path().join("out")));
+        let err = apply_fast(&job).unwrap_err();
+        assert!(err.contains("no longer exists"), "got: {}", err);
+        assert!(!dir.path().join("out").exists());
+    }
+
+    #[test]
+    fn apply_rule_job_skips_empty_and_same_folder() {
+        use crate::domain::{RuleAction, RuleOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("e.epub");
+        std::fs::write(&empty, "").unwrap();
+        let out = apply_fast(&rule_job(empty.clone(), RuleAction::MoveTo(dir.path().join("o")))).unwrap();
+        assert!(matches!(out, RuleOutcome::Skipped(_)));
+        assert!(empty.exists());
+
+        let full = dir.path().join("f.epub");
+        std::fs::write(&full, "x").unwrap();
+        let out = apply_fast(&rule_job(full.clone(), RuleAction::MoveTo(dir.path().to_path_buf()))).unwrap();
+        assert!(matches!(out, RuleOutcome::Skipped(_)));
+        assert!(full.exists());
+    }
+
+    #[test]
+    fn apply_rule_job_rejects_directories() {
+        use crate::domain::RuleAction;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("x.epub");
+        std::fs::create_dir(&sub).unwrap();
+        let err = apply_fast(&rule_job(sub.clone(), RuleAction::MoveTo(dir.path().join("o")))).unwrap_err();
+        assert!(err.contains("not a regular file"), "got: {}", err);
+        assert!(sub.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rule_job_rejects_replaced_file() {
+        use crate::domain::RuleAction;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.epub");
+        std::fs::write(&src, "orig").unwrap();
+        let id = file_id(&src).unwrap();
+        // Replace with a different inode under the same name. Write the new
+        // file first so the old inode can't be recycled for it.
+        let tmp = dir.path().join("tmp");
+        std::fs::write(&tmp, "swapped").unwrap();
+        std::fs::rename(&tmp, &src).unwrap();
+        let mut job = rule_job(src.clone(), RuleAction::MoveTo(dir.path().join("o")));
+        job.expect_id = Some(id);
+        let err = apply_fast(&job).unwrap_err();
+        assert!(err.contains("replaced"), "got: {}", err);
+        assert!(src.exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_stable_waits_for_writer_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.bin");
+        std::fs::write(&path, "a").unwrap();
+        let p2 = path.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p2).unwrap();
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(30));
+                f.write_all(b"b").unwrap();
+                f.sync_all().unwrap();
+            }
+        });
+        // Quiet window = 3 × 100ms, far longer than the writer's 30ms gaps.
+        wait_until_stable(&path, Duration::from_millis(100), 3, Duration::from_secs(5))
+            .await
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 6);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_stable_gives_up_after_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.bin");
+        std::fs::write(&path, "a").unwrap();
+        let p2 = path.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p2).unwrap();
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                f.write_all(b"b").unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let res = wait_until_stable(&path, Duration::from_millis(20), 2, Duration::from_millis(150)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(res.unwrap_err().contains("gave up"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_stable_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = wait_until_stable(dir.path(), Duration::from_millis(1), 1, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rule_job_runs_command_in_file_folder() {
+        use crate::domain::{RuleAction, RuleOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "x").unwrap();
+        let out = apply_fast(&rule_job(src, RuleAction::Command("touch marker".into()))).unwrap();
+        assert_eq!(out, RuleOutcome::Ran);
+        assert!(dir.path().join("marker").exists());
     }
 
     #[test]

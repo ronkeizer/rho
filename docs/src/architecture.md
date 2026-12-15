@@ -197,7 +197,7 @@ original cause of keyboard stalls on large directories.
 
 One `Option<Prompt>` field drives all modals. `Prompt` is an enum:
 `Open` (text input), `Copy` (text input), `Delete` (confirm), `NewFiles`
-(watcher-triggered), `CommandPalette`, `FileActions` (the Enter-on-file
+(watcher-triggered), `ConfirmWatchRules` (watch rules with `confirm: true`), `CommandPalette`, `FileActions` (the Enter-on-file
 chooser; see below), and the list-backed action modals. The view stacks
 `view_modal(prompt)` on top of the panes via iced's `stack![..]`.
 
@@ -302,6 +302,22 @@ are coalesced by a quiet-window debounce before reaching `update`:
   (`~/.rho.yaml`) for *new* files and emits `NewFilesDetected`, which pops
   the `NewFiles` modal. Its id is the constant `"file-watcher"` and its
   folder set is read once at startup.
+  Before the modal, the `NewFilesDetected` handler runs the live
+  `config.watch_rules` through the pure `domain::plan_watch_rules`. That
+  splits the batch into `auto` jobs (run right away by
+  `fs_ops::watch_rules_task`, one task per file → `WatchRuleApplied`. Each
+  task waits (async) for the file to settle, then on a blocking thread
+  claims the destination with a hard link so it never overwrites. Across
+  volumes it makes a verified copy to a hidden temp name first), `confirm` jobs (the
+  `ConfirmWatchRules` modal, Cancel/Confirm via `DeleteFocus`, queued in
+  `pending_rule_confirms` when another modal is up and shown before queued
+  NewFiles) and `unmatched` names (the usual `NewFiles` modal). Rules are
+  looked up per event rather than baked into the subscription, so they
+  hot-reload. Paths rules produce (move destinations, and command inputs
+  while the command runs) are tracked in `App::rule_generated`
+  (`domain::GeneratedPaths`, paths canonicalized, with a 30s grace period
+  after each job finishes)
+  and skip the rules when the watcher reports them.
 - **`pane_watch_subscription`** watches the two panes' *currently open*
   local directories and emits `WatchedDirChanged`, which auto-refreshes any
   pane showing that folder via `App::refresh_local_dir` → `Pane::reload`.

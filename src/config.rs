@@ -45,6 +45,11 @@ pub struct Config {
     /// live in the opposite pane's bottom half.
     #[serde(default)]
     pub quick_view: Vec<crate::domain::QuickViewAction>,
+    /// Automatic actions for files arriving in a watch folder (move into a
+    /// directory or run a command), matched by filename glob. Looked up when
+    /// files arrive, so edits hot-reload.
+    #[serde(default)]
+    pub watch_rules: Vec<crate::domain::WatchRule>,
     /// Folders to watch for new files. Each accepts a `~/` prefix. Non-recursive.
     /// Read once at startup — editing this requires restarting the app.
     pub watch_folders: Vec<String>,
@@ -105,6 +110,7 @@ impl Default for Config {
             theme: ThemeConfig::default(),
             file_actions: Vec::new(),
             quick_view: Vec::new(),
+            watch_rules: Vec::new(),
             watch_folders: vec!["~/Downloads".to_string()],
             terminal_app: None,
             folder_editor: Some(DEFAULT_FOLDER_EDITOR.to_string()),
@@ -636,6 +642,19 @@ fn default_template_yaml() -> &'static str {
      # a pane to that folder. Non-recursive. Restart to apply changes.\n\
      watch_folders:\n\
      \x20\x20- \"~/Downloads\"\n\
+     # Automatic actions for files arriving in a watch folder. The first rule\n\
+     # whose pattern matches runs: move_to moves the file into that folder\n\
+     # (created if missing, never overwrites: \"book (1).epub\"), or command\n\
+     # runs in the background (same placeholders as file_actions). folder\n\
+     # limits a rule to one watch folder. Silent by default; confirm: true\n\
+     # asks first. Unmatched files still get the prompt above. Hot-reloaded.\n\
+     # watch_rules:\n\
+     #   - pattern: \"*.epub\"\n\
+     #     move_to: \"~/Books\"\n\
+     #   - pattern: \"*.pdf\"\n\
+     #     folder: \"~/Downloads\"\n\
+     #     command: \"ocrmypdf {file} {file}\"\n\
+     #     confirm: true\n\
      # macOS only. Which terminal app the SSH / Docker shell actions use.\n\
      # Defaults to \"iTerm\" if /Applications/iTerm.app exists, else \"Terminal\".\n\
      # terminal_app: \"iTerm\"\n\
@@ -1078,6 +1097,46 @@ file_actions:
     #[test]
     fn file_actions_default_to_empty() {
         assert!(Config::default().file_actions.is_empty());
+    }
+
+    #[test]
+    fn watch_rules_deserialize_from_yaml() {
+        let yaml = r#"
+watch_rules:
+  - pattern: "*.epub"
+    move_to: "~/Dropbox/Supernote/Documents/Saved"
+  - pattern: "*.pdf"
+    folder: "~/Downloads"
+    command: "echo {file}"
+    confirm: true
+"#;
+        let c: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(c.watch_rules.len(), 2);
+        assert_eq!(c.watch_rules[0].move_to.as_deref(), Some("~/Dropbox/Supernote/Documents/Saved"));
+        assert!(!c.watch_rules[0].confirm);
+        assert!(c.watch_rules[0].folder.is_none());
+        assert!(c.watch_rules[1].confirm);
+        assert_eq!(c.watch_rules[1].command.as_deref(), Some("echo {file}"));
+    }
+
+    #[test]
+    fn default_template_parses_and_its_watch_rules_example_is_valid() {
+        let tpl = default_template_yaml();
+        serde_yaml::from_str::<Config>(tpl).expect("template parses");
+        // Uncomment the watch_rules example block and make sure it parses too.
+        let start = tpl.find("# watch_rules:").expect("example present");
+        let block: String = tpl[start..]
+            .lines()
+            .take_while(|l| l.starts_with("# watch_rules:") || l.starts_with("#   "))
+            .map(|l| format!("{}\n", &l[2..]))
+            .collect();
+        let c: Config = serde_yaml::from_str(&block).expect("example parses");
+        assert_eq!(c.watch_rules.len(), 2);
+    }
+
+    #[test]
+    fn watch_rules_default_to_empty() {
+        assert!(Config::default().watch_rules.is_empty());
     }
 
     #[test]

@@ -357,6 +357,49 @@ pub fn view_modal<'a>(
             ]
             .spacing(10)
         }
+        Prompt::ConfirmWatchRules { jobs, focus } => {
+            let cancel_style: fn(&Theme, button::Status) -> button::Style =
+                if *focus == DeleteFocus::Cancel {
+                    button::primary
+                } else {
+                    button::secondary
+                };
+            let confirm_style: fn(&Theme, button::Status) -> button::Style =
+                if *focus == DeleteFocus::Confirm {
+                    button::primary
+                } else {
+                    button::secondary
+                };
+
+            // Every job is listed (Apply runs all of them, so all must be
+            // reviewable); a long list scrolls instead of growing the modal.
+            let mut rows = column![].spacing(2);
+            for job in jobs {
+                rows = rows.push(text(format!("• {}", job.describe())).size(12));
+            }
+            let list = scrollable(rows).height(Length::Fixed(
+                (jobs.len() as f32 * 18.0).clamp(18.0, 220.0),
+            ));
+
+            let actions = row![
+                button(text("Skip"))
+                    .on_press(Message::PromptCancel)
+                    .padding(Padding::from([6, 16]))
+                    .style(cancel_style),
+                button(text("Apply"))
+                    .on_press(Message::PromptSubmit)
+                    .padding(Padding::from([6, 16]))
+                    .style(confirm_style),
+            ]
+            .spacing(10);
+            column![
+                text("Apply watch rules?").size(15),
+                list,
+                actions,
+                text("Tab or ←/→ switch  ·  Enter activate  ·  Esc skip").size(11),
+            ]
+            .spacing(10)
+        }
         Prompt::NewFiles {
             folder,
             files,

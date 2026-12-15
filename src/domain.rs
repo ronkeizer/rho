@@ -636,6 +636,13 @@ pub enum Prompt {
         size_bytes: u64,
         focus: DeleteFocus,
     },
+    /// A `watch_rules` entry with `confirm: true` matched newly-arrived
+    /// files; ask before running `jobs`. Reuses [`DeleteFocus`] for the
+    /// Cancel/Confirm button state.
+    ConfirmWatchRules {
+        jobs: Vec<RuleJob>,
+        focus: DeleteFocus,
+    },
     /// Filesystem watcher noticed new files in a watched folder; ask the user
     /// whether to open the folder in one of the panes.
     NewFiles {
@@ -823,6 +830,227 @@ pub fn newest_name(candidates: Vec<(String, Option<SystemTime>)>) -> Option<Stri
         .enumerate()
         .max_by_key(|(i, (_, mtime))| (*mtime, *i))
         .map(|(_, (name, _))| name)
+}
+
+/// A `watch_rules` entry from `~/.rho.yaml`: when a file matching `pattern`
+/// lands in a watched folder (see `watch_folders`), act on it automatically
+/// instead of (only) offering to open the folder. Exactly one of `move_to` /
+/// `command` must be set; a rule with neither or both is ignored (see
+/// [`WatchRule::action`]). `folder`, when set, limits the rule to one watch
+/// folder; otherwise it applies to all of them. `confirm: true` asks before
+/// acting (the [`Prompt::ConfirmWatchRules`] modal); the default is silent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct WatchRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub move_to: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// What a matched [`WatchRule`] does to one file, with paths already
+/// tilde-expanded and command placeholders already substituted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleAction {
+    /// Move the file into this directory (created if missing; the name is
+    /// de-duplicated on collision rather than overwriting).
+    MoveTo(PathBuf),
+    /// Run this shell line in the background, with the file's folder as cwd.
+    Command(String),
+}
+
+/// A file's on-disk identity (`(dev, inode)` on Unix). Recorded for
+/// `confirm: true` jobs so a file swapped in under the same name while the
+/// modal was open isn't acted on.
+pub type FileId = (u64, u64);
+
+/// One file + the action a rule picked for it. Built by [`plan_watch_rules`],
+/// executed by `fs_ops::watch_rules_task`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleJob {
+    pub src: PathBuf,
+    pub action: RuleAction,
+    /// When set, the job is rejected unless `src` still has this identity.
+    pub expect_id: Option<FileId>,
+}
+
+/// What a successfully-finished [`RuleJob`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleOutcome {
+    /// Moved to this exact path (possibly de-duplicated, `name (1).ext`).
+    Moved(PathBuf),
+    /// The command exited 0.
+    Ran,
+    /// Deliberately not acted on (e.g. a zero-byte placeholder); the reason
+    /// is for logs only.
+    Skipped(String),
+}
+
+impl RuleJob {
+    /// The file's name, for status / modal text.
+    pub fn file_name(&self) -> String {
+        self.src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.src.display().to_string())
+    }
+
+    /// One-line human description including the source folder (jobs from
+    /// different watch folders can share a name), e.g.
+    /// `book.epub (in /…/Downloads) → /…/Saved`.
+    pub fn describe(&self) -> String {
+        let origin = self
+            .src
+            .parent()
+            .map(|p| format!(" (in {})", p.display()))
+            .unwrap_or_default();
+        match &self.action {
+            RuleAction::MoveTo(dir) => format!("{}{} → {}", self.file_name(), origin, dir.display()),
+            RuleAction::Command(cmd) => format!("{}{}: run {}", self.file_name(), origin, cmd),
+        }
+    }
+}
+
+impl WatchRule {
+    /// Resolve the rule's action for `src`, or `None` when the rule is
+    /// malformed (neither or both of `move_to` / `command`, or an empty
+    /// value). `expand` tilde-expands `move_to`.
+    pub fn action(&self, src: &Path, expand: &dyn Fn(&str) -> PathBuf) -> Option<RuleAction> {
+        let move_to = self.move_to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let command = self.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (move_to, command) {
+            (Some(dir), None) => Some(RuleAction::MoveTo(expand(dir))),
+            (None, Some(cmd)) => Some(RuleAction::Command(substitute_command(cmd, src))),
+            _ => None,
+        }
+    }
+
+    /// Whether this rule is scoped to `folder` (or unscoped).
+    fn applies_to_folder(&self, folder: &Path, expand: &dyn Fn(&str) -> PathBuf) -> bool {
+        match self.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(f) => expand(f) == folder,
+        }
+    }
+}
+
+/// How [`plan_watch_rules`] split a batch of newly-arrived files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulePlan {
+    /// Run right away, silently.
+    pub auto: Vec<RuleJob>,
+    /// Run only after the user confirms.
+    pub confirm: Vec<RuleJob>,
+    /// No rule handled these — they go to the usual NewFiles modal.
+    pub unmatched: Vec<String>,
+}
+
+/// Split `files` (names inside `folder`) by the first valid rule that matches
+/// each one, in config order. Pure — no filesystem access, so it's cheap to
+/// run on the UI thread; readiness checks (stable size, non-empty, identity)
+/// happen in the background job. `expand` tilde-expands paths in the rules.
+/// A rule that would move a file into the folder it's already in matches
+/// but is a no-op, so the file lands in `unmatched` (this also stops a broad
+/// rule from renaming its own output over and over).
+pub fn plan_watch_rules(
+    rules: &[WatchRule],
+    folder: &Path,
+    files: Vec<String>,
+    expand: &dyn Fn(&str) -> PathBuf,
+) -> RulePlan {
+    let mut plan = RulePlan::default();
+    for name in files {
+        let src = folder.join(&name);
+        let hit = rules
+            .iter()
+            .filter(|r| glob_match(&r.pattern, &name) && r.applies_to_folder(folder, expand))
+            .find_map(|r| r.action(&src, expand).map(|a| (r.confirm, a)))
+            .filter(|(_, a)| !matches!(a, RuleAction::MoveTo(dir) if dir == folder));
+        match hit {
+            Some((confirm, action)) => {
+                let job = RuleJob { src, action, expect_id: None };
+                if confirm {
+                    plan.confirm.push(job);
+                } else {
+                    plan.auto.push(job);
+                }
+            }
+            None => plan.unmatched.push(name),
+        }
+    }
+    plan
+}
+
+/// Paths that watch rules themselves just produced — a move's destination,
+/// or a command's input that it may rewrite in place (`sed -i` renames a temp
+/// file over it). The watcher reports those as new arrivals; they're kept
+/// out of rule matching so a rule can't retrigger itself or two rules can't
+/// bounce a file between watched folders. An entry is held while its job runs
+/// and for [`GeneratedPaths::GRACE`] after it finishes, then expires. The
+/// grace is generous because the watcher's debounce is a sliding window — a
+/// long burst of arrivals can hold an event back well past 500ms. Callers
+/// should normalize paths (see `App::norm_path`) on both sides.
+#[derive(Debug, Default)]
+pub struct GeneratedPaths {
+    /// `None` = job still running (no expiry yet); `Some(t)` = expires at `t`.
+    entries: std::collections::HashMap<PathBuf, Option<std::time::Instant>>,
+}
+
+impl GeneratedPaths {
+    pub const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// `path` may change while a job runs — suppress until it finishes.
+    pub fn mark_running(&mut self, path: PathBuf) {
+        self.entries.insert(path, None);
+    }
+
+    /// The job touching `path` finished at `now`; suppress for the grace
+    /// period.
+    pub fn mark_done(&mut self, path: PathBuf, now: std::time::Instant) {
+        self.entries.insert(path, Some(now + Self::GRACE));
+    }
+
+    /// The job touching `path` turned out not to change it (skipped) — stop
+    /// suppressing right away, so the real arrival that follows (e.g. the
+    /// finished download replacing an empty placeholder) gets its rule.
+    pub fn clear(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    /// Whether an arrival at `path` came from a rule. Drops expired entries.
+    pub fn is_generated(&mut self, path: &Path, now: std::time::Instant) -> bool {
+        self.entries.retain(|_, exp| exp.map_or(true, |t| t > now));
+        self.entries.contains_key(path)
+    }
+}
+
+/// Status-bar text for a finished rule job, e.g. `Moved book.epub → Saved`.
+/// `None` for a skipped job (nothing the user needs to hear about).
+pub fn watch_rule_status(job: &RuleJob, outcome: &RuleOutcome) -> Option<String> {
+    match outcome {
+        RuleOutcome::Moved(dest) => {
+            let dir = dest
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dest.display().to_string());
+            let new_name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some(if new_name == job.file_name() {
+                format!("Moved {} → {}", new_name, dir)
+            } else {
+                format!("Moved {} → {}/{}", job.file_name(), dir, new_name)
+            })
+        }
+        RuleOutcome::Ran => Some(format!("Ran watch rule on {}", job.file_name())),
+        RuleOutcome::Skipped(_) => None,
+    }
 }
 
 /// Connection details for a running in-app FTP server. Built by
@@ -2613,6 +2841,145 @@ mod tests {
         p.append_chunk(vec![mk_entry("old.txt", false, Some(1)), mk_entry("new.pdf", false, Some(2))]);
         assert_eq!(p.cursor_name().as_deref(), Some("new.pdf"));
         assert!(p.pending_focus.is_none());
+    }
+
+    fn rule(pattern: &str) -> WatchRule {
+        WatchRule {
+            pattern: pattern.into(),
+            folder: None,
+            move_to: None,
+            command: None,
+            confirm: false,
+        }
+    }
+
+    fn fake_expand(p: &str) -> PathBuf {
+        PathBuf::from(p.replacen('~', "/home/u", 1))
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn plan_watch_rules_splits_auto_confirm_unmatched() {
+        let rules = vec![
+            WatchRule { move_to: Some("~/Saved".into()), ..rule("*.epub") },
+            WatchRule { command: Some("ocr {file}".into()), confirm: true, ..rule("*.pdf") },
+        ];
+        let folder = Path::new("/home/u/Downloads");
+        let plan = plan_watch_rules(
+            &rules,
+            folder,
+            names(&["Book.EPUB", "scan.pdf", "notes.txt"]),
+            &fake_expand,
+        );
+        assert_eq!(
+            plan.auto,
+            vec![RuleJob {
+                src: folder.join("Book.EPUB"),
+                action: RuleAction::MoveTo(PathBuf::from("/home/u/Saved")),
+                expect_id: None,
+            }]
+        );
+        assert_eq!(
+            plan.confirm,
+            vec![RuleJob {
+                src: folder.join("scan.pdf"),
+                action: RuleAction::Command(substitute_command("ocr {file}", &folder.join("scan.pdf"))),
+                expect_id: None,
+            }]
+        );
+        assert_eq!(plan.unmatched, names(&["notes.txt"]));
+    }
+
+    #[test]
+    fn plan_watch_rules_first_valid_match_wins() {
+        let rules = vec![
+            // Malformed (both set) — skipped, not a match.
+            WatchRule { move_to: Some("/a".into()), command: Some("x".into()), ..rule("*.epub") },
+            // Malformed (neither set) — skipped.
+            rule("*.epub"),
+            WatchRule { move_to: Some("/b".into()), ..rule("*.epub") },
+            WatchRule { move_to: Some("/c".into()), ..rule("*") },
+        ];
+        let plan = plan_watch_rules(&rules, Path::new("/d"), names(&["x.epub"]), &fake_expand);
+        assert_eq!(plan.auto[0].action, RuleAction::MoveTo(PathBuf::from("/b")));
+    }
+
+    #[test]
+    fn plan_watch_rules_respects_folder_scope() {
+        let rules = vec![WatchRule {
+            folder: Some("~/Downloads".into()),
+            move_to: Some("/out".into()),
+            ..rule("*.epub")
+        }];
+        let other = plan_watch_rules(&rules, Path::new("/home/u/Desktop"), names(&["a.epub"]), &fake_expand);
+        assert!(other.auto.is_empty());
+        assert_eq!(other.unmatched, names(&["a.epub"]));
+        let dl = plan_watch_rules(&rules, Path::new("/home/u/Downloads"), names(&["a.epub"]), &fake_expand);
+        assert_eq!(dl.auto.len(), 1);
+    }
+
+    #[test]
+    fn plan_watch_rules_same_folder_move_is_unmatched() {
+        let rules = vec![WatchRule { move_to: Some("~/Downloads".into()), ..rule("*") }];
+        let plan = plan_watch_rules(&rules, Path::new("/home/u/Downloads"), names(&["a.epub"]), &fake_expand);
+        assert!(plan.auto.is_empty());
+        assert_eq!(plan.unmatched, names(&["a.epub"]));
+    }
+
+    #[test]
+    fn generated_paths_hold_while_running_then_expire() {
+        let t0 = std::time::Instant::now();
+        let mut g = GeneratedPaths::default();
+        let p = PathBuf::from("/d/a.txt");
+        assert!(!g.is_generated(&p, t0));
+        g.mark_running(p.clone());
+        // Running entries never expire on their own.
+        assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(3600)));
+        g.mark_done(p.clone(), t0);
+        assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(1)));
+        assert!(g.is_generated(&p, t0 + GeneratedPaths::GRACE - std::time::Duration::from_millis(1)));
+        assert!(!g.is_generated(&p, t0 + GeneratedPaths::GRACE));
+        // Expired entries are pruned, not just ignored.
+        assert!(g.entries.is_empty());
+        // A skip clears a running marker immediately.
+        g.mark_running(p.clone());
+        g.clear(&p);
+        assert!(!g.is_generated(&p, t0));
+    }
+
+    #[test]
+    fn watch_rule_status_texts() {
+        let mv = RuleJob {
+            src: PathBuf::from("/d/book.epub"),
+            action: RuleAction::MoveTo(PathBuf::from("/x/Saved")),
+            expect_id: None,
+        };
+        assert_eq!(
+            watch_rule_status(&mv, &RuleOutcome::Moved(PathBuf::from("/x/Saved/book.epub"))).as_deref(),
+            Some("Moved book.epub → Saved")
+        );
+        assert_eq!(
+            watch_rule_status(&mv, &RuleOutcome::Moved(PathBuf::from("/x/Saved/book (1).epub"))).as_deref(),
+            Some("Moved book.epub → Saved/book (1).epub")
+        );
+        assert_eq!(
+            watch_rule_status(&mv, &RuleOutcome::Ran).as_deref(),
+            Some("Ran watch rule on book.epub")
+        );
+        assert_eq!(watch_rule_status(&mv, &RuleOutcome::Skipped("empty".into())), None);
+    }
+
+    #[test]
+    fn rule_job_describe() {
+        let job = RuleJob {
+            src: PathBuf::from("/d/a.pdf"),
+            action: RuleAction::Command("ocr a.pdf".into()),
+            expect_id: None,
+        };
+        assert_eq!(job.describe(), "a.pdf (in /d): run ocr a.pdf");
     }
 
     #[test]

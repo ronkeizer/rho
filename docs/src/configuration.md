@@ -42,6 +42,7 @@ its default.
 | `file_actions` | list of actions | _(empty)_ | Custom "open with…" entries shown in the file-action chooser. See [File actions](#file-actions) below. |
 | `quick_view` | list of actions | _(empty)_ | Live cursor-driven previews shown in the opposite pane. See [Quick view](#quick-view) below. |
 | `watch_folders` | list of strings | `["~/Downloads"]` | Folders to watch for new files. Read once at startup; restart to apply changes. |
+| `watch_rules` | list of rules | _(empty)_ | Automatic move / command for matching files that land in a watch folder. Hot-reloaded. See [Watch rules](#watch-rules) below. |
 | `terminal_app` | string | _(auto)_ | macOS only. Which terminal app to launch for the SSH `Connect`, Docker `Shell`, `Open Claude Code in this folder`, and `Open Terminal in this folder` actions. Common values: `"iTerm"`, `"Terminal"`. Omit (or leave `None`) to auto-pick: `iTerm` when `/Applications/iTerm.app` exists, otherwise `Terminal`. Ignored on Linux / Windows. |
 | `folder_editor` | string | `/usr/local/bin/code` | Editor binary for the **Open folder in editor** action, invoked as `<folder_editor> <folder>`. Defaults to the VS Code CLI. Point it at any editor that opens a directory argument (Sublime's `subl`, a `code` under `/opt/homebrew/bin`, an editor wrapper script, etc.). A blank value falls back to the default. |
 | `editor` | string | _(unset)_ | Editor for opening a **file**: the settings file (`⌘,`), a newly created file, and **edit selected file**. Invoked as `<editor> <file>`; the value is split on whitespace, so `"code -n"` passes `-n` too. When unset, rho uses `$VISUAL` / `$EDITOR`, then the platform default (`open -t` on macOS — often Xcode). Set this to pin a real editor. |
@@ -197,6 +198,62 @@ recently modified one, if several arrived) and scrolls it into view.
   modal doesn't fire on browser temps.
 - A 500ms quiet window coalesces bursts (e.g. extracting an archive) into a
   single modal.
+
+## Watch rules
+
+`watch_rules` act on files as they arrive in a watch folder, with no
+prompt. Example: send every downloaded `.epub` to a Supernote sync folder:
+
+```yaml
+watch_rules:
+  - pattern: "*.epub"
+    move_to: "~/Dropbox/Supernote/Documents/Saved"
+  - pattern: "*.pdf"
+    folder: "~/Downloads"
+    command: "ocrmypdf {file} {file}"
+    confirm: true
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `pattern` | glob | Matched against the file name (`*` / `?`, case-insensitive), same as `file_actions`. |
+| `move_to` | path | Move the file into this folder. `~/` expands. The folder is created if missing. An existing file is never overwritten: the incoming one becomes `book (1).epub`. |
+| `command` | string | Run this shell line in the background, in the file's folder. Same [placeholders](#file-actions) as `file_actions`. Not supported on Windows yet (the rule fails with an error). |
+| `folder` | path | Optional. Limit the rule to this watch folder. Omitted means every folder in `watch_folders`. |
+| `confirm` | bool | Default `false` (silent). `true` shows an **Apply watch rules?** modal listing each file and its action first. `Enter` applies, `Esc` skips (the files stay put). |
+
+Each rule needs exactly one of `move_to` / `command`. A rule with neither or
+both is ignored.
+
+- The **first** rule whose `pattern` (and `folder`, if set) matches wins,
+  in config order.
+- Files handled by a rule are left out of the new-files modal. Files no
+  rule matched still get it as usual.
+- Successes show in the status bar (`Moved book.epub → Saved`). Failures
+  show as an error there and are logged to stderr.
+- Rules only see files in `watch_folders`. A rule whose `folder` isn't
+  watched never fires.
+- Before acting, rho waits until the file's size and modification time have
+  stayed the same for 2 seconds, so a program still writing to the file
+  isn't interrupted. It gives up after 30 minutes.
+- Moves across volumes copy to a hidden temp file first and only delete the
+  original if it didn't change during the copy. On macOS the copy keeps
+  Finder tags and other extended attributes. On Linux it doesn't.
+- Zero-byte files are skipped. Firefox creates the final name empty before
+  the download finishes, and the finishing rename triggers the rule then.
+- Only regular files are handled. Directories and symlinks are left alone.
+  With `confirm: true`, a file replaced under the same name while the modal
+  is open is left alone too (macOS / Linux). Files arriving while the
+  modal is open go into the next modal, so **Apply** only runs what's listed.
+  That next modal opens with **Skip** focused, so a held `Enter` can't
+  approve it unseen.
+- A `move_to` pointing at the folder the file is already in (also through a
+  symlink) does nothing. A file a rule moves into another watched folder
+  isn't run through the rules again there, so two rules can't bounce it
+  back and forth. A `command` that rewrites its own input in place
+  (`sed -i`) doesn't retrigger its rule either.
+- Rules are read from the live settings each time files arrive, so edits
+  apply without a restart. Adding a new watch folder still needs one.
 
 ## File actions
 
@@ -459,6 +516,10 @@ theme:
 # Folders to watch for new files.
 watch_folders:
   - "~/Downloads"
+# Automatic actions for arriving files — see the Watch rules section above.
+# watch_rules:
+#   - pattern: "*.epub"
+#     move_to: "~/Books"
 # Dropbox backend (optional). See the Dropbox section above.
 # dropbox:
 #   app_key: "xxxxxxxxxxxxxxx"
