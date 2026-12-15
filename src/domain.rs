@@ -899,11 +899,18 @@ impl RuleJob {
             .unwrap_or_else(|| self.src.display().to_string())
     }
 
-    /// One-line human description, e.g. `book.epub → /…/Saved`.
+    /// One-line human description including the source folder (jobs from
+    /// different watch folders can share a name), e.g.
+    /// `book.epub (in /…/Downloads) → /…/Saved`.
     pub fn describe(&self) -> String {
+        let origin = self
+            .src
+            .parent()
+            .map(|p| format!(" (in {})", p.display()))
+            .unwrap_or_default();
         match &self.action {
-            RuleAction::MoveTo(dir) => format!("{} → {}", self.file_name(), dir.display()),
-            RuleAction::Command(cmd) => format!("{}: run {}", self.file_name(), cmd),
+            RuleAction::MoveTo(dir) => format!("{}{} → {}", self.file_name(), origin, dir.display()),
+            RuleAction::Command(cmd) => format!("{}{}: run {}", self.file_name(), origin, cmd),
         }
     }
 }
@@ -983,8 +990,10 @@ pub fn plan_watch_rules(
 /// file over it). The watcher reports those as new arrivals; they're kept
 /// out of rule matching so a rule can't retrigger itself or two rules can't
 /// bounce a file between watched folders. An entry is held while its job runs
-/// and for [`GeneratedPaths::GRACE`] after it finishes (longer than the
-/// watcher's 500ms debounce), then expires.
+/// and for [`GeneratedPaths::GRACE`] after it finishes, then expires. The
+/// grace is generous because the watcher's debounce is a sliding window — a
+/// long burst of arrivals can hold an event back well past 500ms. Callers
+/// should normalize paths (see `App::norm_path`) on both sides.
 #[derive(Debug, Default)]
 pub struct GeneratedPaths {
     /// `None` = job still running (no expiry yet); `Some(t)` = expires at `t`.
@@ -992,7 +1001,7 @@ pub struct GeneratedPaths {
 }
 
 impl GeneratedPaths {
-    pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+    pub const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// `path` may change while a job runs — suppress until it finishes.
     pub fn mark_running(&mut self, path: PathBuf) {
@@ -1003,6 +1012,13 @@ impl GeneratedPaths {
     /// period.
     pub fn mark_done(&mut self, path: PathBuf, now: std::time::Instant) {
         self.entries.insert(path, Some(now + Self::GRACE));
+    }
+
+    /// The job touching `path` turned out not to change it (skipped) — stop
+    /// suppressing right away, so the real arrival that follows (e.g. the
+    /// finished download replacing an empty placeholder) gets its rule.
+    pub fn clear(&mut self, path: &Path) {
+        self.entries.remove(path);
     }
 
     /// Whether an arrival at `path` came from a rule. Drops expired entries.
@@ -2924,9 +2940,14 @@ mod tests {
         assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(3600)));
         g.mark_done(p.clone(), t0);
         assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(1)));
+        assert!(g.is_generated(&p, t0 + GeneratedPaths::GRACE - std::time::Duration::from_millis(1)));
         assert!(!g.is_generated(&p, t0 + GeneratedPaths::GRACE));
         // Expired entries are pruned, not just ignored.
         assert!(g.entries.is_empty());
+        // A skip clears a running marker immediately.
+        g.mark_running(p.clone());
+        g.clear(&p);
+        assert!(!g.is_generated(&p, t0));
     }
 
     #[test]
@@ -2958,7 +2979,7 @@ mod tests {
             action: RuleAction::Command("ocr a.pdf".into()),
             expect_id: None,
         };
-        assert_eq!(job.describe(), "a.pdf: run ocr a.pdf");
+        assert_eq!(job.describe(), "a.pdf (in /d): run ocr a.pdf");
     }
 
     #[test]

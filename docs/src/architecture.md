@@ -315,7 +315,8 @@ are coalesced by a quiet-window debounce before reaching `update`:
   looked up per event rather than baked into the subscription, so they
   hot-reload. Paths rules produce (move destinations, and command inputs
   while the command runs) are tracked in `App::rule_generated`
-  (`domain::GeneratedPaths`, with a 5s grace period after each job finishes)
+  (`domain::GeneratedPaths`, paths canonicalized, with a 30s grace period
+  after each job finishes)
   and skip the rules when the watcher reports them.
 - **`pane_watch_subscription`** watches the two panes' *currently open*
   local directories and emits `WatchedDirChanged`, which auto-refreshes any

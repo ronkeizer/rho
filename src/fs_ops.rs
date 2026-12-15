@@ -3097,6 +3097,12 @@ pub fn move_file_no_clobber(src: &Path, dir: &Path, name: &str) -> std::io::Resu
     use std::io::ErrorKind;
     match link_no_clobber(src, dir, name) {
         Ok(dest) => {
+            // If the source was swapped out between the link and now, the
+            // destination already holds the file we meant to move; leave the
+            // replacement where it is.
+            if file_id(src).is_some() && file_id(src) != file_id(&dest) {
+                return Ok(dest);
+            }
             if let Err(e) = std::fs::remove_file(src) {
                 let _ = std::fs::remove_file(&dest);
                 return Err(e);
@@ -3112,20 +3118,30 @@ pub fn move_file_no_clobber(src: &Path, dir: &Path, name: &str) -> std::io::Resu
 /// temp name, atomic publish, then unlink `src` if it's still the same file.
 fn copy_then_publish(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
-    let before = std::fs::symlink_metadata(src)?;
-    let before_key = change_key(src, &before);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".rho-move-{}-{}.tmp", std::process::id(), nanos));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before_key = change_key(src, &std::fs::symlink_metadata(src)?);
+    // Exclusively reserve the staging file (hidden, so the watcher ignores
+    // it), so concurrent jobs never share one.
+    let tmp = loop {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = dir.join(format!(".rho-move-{}-{}.tmp", std::process::id(), seq));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => break p,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let cleanup = |e: Error| {
         let _ = std::fs::remove_file(&tmp);
         e
     };
     std::fs::copy(src, &tmp).map_err(cleanup)?;
-    let after = std::fs::symlink_metadata(src).map_err(cleanup)?;
-    if change_key(src, &after) != before_key {
+    let unchanged = || {
+        std::fs::symlink_metadata(src)
+            .map(|m| change_key(src, &m) == before_key)
+            .unwrap_or(false)
+    };
+    if !unchanged() {
         return Err(cleanup(Error::other("source changed while copying; left in place")));
     }
     let dest = match link_no_clobber(&tmp, dir, name) {
@@ -3134,22 +3150,41 @@ fn copy_then_publish(src: &Path, dir: &Path, name: &str) -> std::io::Result<Path
             dest
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(cleanup(e)),
-        // Destination filesystem without hard links: fall back to a rename
-        // onto a name that's free right now (a narrow race, but only on
-        // such filesystems).
+        // Destination filesystem without hard links (exFAT, …): claim the
+        // final name with an exclusive create, then rename the staged copy
+        // over our own placeholder — still never over someone else's file.
         Err(_) => {
-            let dest = (0..10_000)
-                .map(|n| dir.join(numbered_name(name, n)))
-                .find(|p| std::fs::symlink_metadata(p).is_err())
-                .ok_or_else(|| cleanup(Error::new(ErrorKind::AlreadyExists, "no free file name")))?;
-            std::fs::rename(&tmp, &dest).map_err(cleanup)?;
+            let dest = create_new_numbered(dir, name).map_err(cleanup)?;
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(cleanup(e));
+            }
             dest
         }
     };
-    if file_id(src) == before_key.2 {
-        std::fs::remove_file(src)?;
+    // Re-check right before unlinking: if a writer touched or replaced the
+    // source meanwhile, keep it rather than lose the newer data.
+    if !unchanged() {
+        return Err(Error::other(format!(
+            "source changed during the move; copied to {} and left the original in place",
+            dest.display()
+        )));
     }
+    std::fs::remove_file(src)?;
     Ok(dest)
+}
+
+/// Exclusively create an empty `dir/name`, `dir/name (1)`, … and return it.
+fn create_new_numbered(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 0..10_000 {
+        let dest = dir.join(numbered_name(name, n));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
 }
 
 /// Run a custom file-action `command` in a new terminal window, with `cwd` as
@@ -4433,6 +4468,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".rho-move-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn create_new_numbered_skips_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let p = create_new_numbered(dir.path(), "a.txt").unwrap();
+        assert_eq!(p, dir.path().join("a (1).txt"));
+        let p2 = create_new_numbered(dir.path(), "a.txt").unwrap();
+        assert_eq!(p2, dir.path().join("a (2).txt"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
     }
 
     #[test]
