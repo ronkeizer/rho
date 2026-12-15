@@ -978,6 +978,40 @@ pub fn plan_watch_rules(
     plan
 }
 
+/// Paths that watch rules themselves just produced — a move's destination,
+/// or a command's input that it may rewrite in place (`sed -i` renames a temp
+/// file over it). The watcher reports those as new arrivals; they're kept
+/// out of rule matching so a rule can't retrigger itself or two rules can't
+/// bounce a file between watched folders. An entry is held while its job runs
+/// and for [`GeneratedPaths::GRACE`] after it finishes (longer than the
+/// watcher's 500ms debounce), then expires.
+#[derive(Debug, Default)]
+pub struct GeneratedPaths {
+    /// `None` = job still running (no expiry yet); `Some(t)` = expires at `t`.
+    entries: std::collections::HashMap<PathBuf, Option<std::time::Instant>>,
+}
+
+impl GeneratedPaths {
+    pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// `path` may change while a job runs — suppress until it finishes.
+    pub fn mark_running(&mut self, path: PathBuf) {
+        self.entries.insert(path, None);
+    }
+
+    /// The job touching `path` finished at `now`; suppress for the grace
+    /// period.
+    pub fn mark_done(&mut self, path: PathBuf, now: std::time::Instant) {
+        self.entries.insert(path, Some(now + Self::GRACE));
+    }
+
+    /// Whether an arrival at `path` came from a rule. Drops expired entries.
+    pub fn is_generated(&mut self, path: &Path, now: std::time::Instant) -> bool {
+        self.entries.retain(|_, exp| exp.map_or(true, |t| t > now));
+        self.entries.contains_key(path)
+    }
+}
+
 /// Status-bar text for a finished rule job, e.g. `Moved book.epub → Saved`.
 /// `None` for a skipped job (nothing the user needs to hear about).
 pub fn watch_rule_status(job: &RuleJob, outcome: &RuleOutcome) -> Option<String> {
@@ -2877,6 +2911,22 @@ mod tests {
         let plan = plan_watch_rules(&rules, Path::new("/home/u/Downloads"), names(&["a.epub"]), &fake_expand);
         assert!(plan.auto.is_empty());
         assert_eq!(plan.unmatched, names(&["a.epub"]));
+    }
+
+    #[test]
+    fn generated_paths_hold_while_running_then_expire() {
+        let t0 = std::time::Instant::now();
+        let mut g = GeneratedPaths::default();
+        let p = PathBuf::from("/d/a.txt");
+        assert!(!g.is_generated(&p, t0));
+        g.mark_running(p.clone());
+        // Running entries never expire on their own.
+        assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(3600)));
+        g.mark_done(p.clone(), t0);
+        assert!(g.is_generated(&p, t0 + std::time::Duration::from_secs(1)));
+        assert!(!g.is_generated(&p, t0 + GeneratedPaths::GRACE));
+        // Expired entries are pruned, not just ignored.
+        assert!(g.entries.is_empty());
     }
 
     #[test]

@@ -233,17 +233,23 @@ both is ignored.
   show as an error there and are logged to stderr.
 - Rules only see files in `watch_folders`. A rule whose `folder` isn't
   watched never fires.
-- Before acting, rho waits until the file's size and modification time stop
-  changing, so a program still writing to the file isn't interrupted. It
-  gives up after 30 minutes.
+- Before acting, rho waits until the file's size and modification time have
+  stayed the same for 2 seconds, so a program still writing to the file
+  isn't interrupted. It gives up after 30 minutes.
+- Moves across volumes copy to a hidden temp file first (keeping Finder tags
+  and other extended attributes) and only delete the original if it didn't
+  change during the copy.
 - Zero-byte files are skipped. Firefox creates the final name empty before
   the download finishes, and the finishing rename triggers the rule then.
 - Only regular files are handled. Directories and symlinks are left alone.
   With `confirm: true`, a file replaced under the same name while the modal
-  is open is left alone too.
-- A `move_to` pointing at the folder the file is already in does nothing.
-  A file a rule moves into another watched folder isn't run through the
-  rules again there, so two rules can't bounce it back and forth.
+  is open is left alone too (macOS / Linux). Files arriving while the
+  modal is open go into the next modal, so **Apply** only runs what's listed.
+- A `move_to` pointing at the folder the file is already in (also through a
+  symlink) does nothing. A file a rule moves into another watched folder
+  isn't run through the rules again there, so two rules can't bounce it
+  back and forth. A `command` that rewrites its own input in place
+  (`sed -i`) doesn't retrigger its rule either.
 - Rules are read from the live settings each time files arrive, so edits
   apply without a restart. Adding a new watch folder still needs one.
 

@@ -305,15 +305,18 @@ are coalesced by a quiet-window debounce before reaching `update`:
   Before the modal, the `NewFilesDetected` handler runs the live
   `config.watch_rules` through the pure `domain::plan_watch_rules`. That
   splits the batch into `auto` jobs (run right away by
-  `fs_ops::watch_rules_task`, one task per file → `WatchRuleApplied`; the
-  blocking body waits for the file to settle and claims the destination
-  with a hard link or `create_new` copy so it never overwrites), `confirm` jobs (the
+  `fs_ops::watch_rules_task`, one task per file → `WatchRuleApplied`. Each
+  task waits (async) for the file to settle, then on a blocking thread
+  claims the destination with a hard link so it never overwrites. Across
+  volumes it makes a verified copy to a hidden temp name first), `confirm` jobs (the
   `ConfirmWatchRules` modal, Cancel/Confirm via `DeleteFocus`, queued in
   `pending_rule_confirms` when another modal is up and shown before queued
   NewFiles) and `unmatched` names (the usual `NewFiles` modal). Rules are
   looked up per event rather than baked into the subscription, so they
-  hot-reload. Destinations of rule moves into a watched folder are kept in
-  `App::rule_moved` and skip the rules once when the watcher reports them.
+  hot-reload. Paths rules produce (move destinations, and command inputs
+  while the command runs) are tracked in `App::rule_generated`
+  (`domain::GeneratedPaths`, with a 5s grace period after each job finishes)
+  and skip the rules when the watcher reports them.
 - **`pane_watch_subscription`** watches the two panes' *currently open*
   local directories and emits `WatchedDirChanged`, which auto-refreshes any
   pane showing that folder via `App::refresh_local_dir` → `Pane::reload`.

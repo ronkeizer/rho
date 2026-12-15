@@ -375,10 +375,9 @@ struct App {
     /// `confirm: true` watch-rule jobs that arrived while another modal was
     /// open. Shown (as one ConfirmWatchRules modal) before queued NewFiles.
     pending_rule_confirms: Vec<domain::RuleJob>,
-    /// Destinations of rule moves into a *watched* folder. The watcher will
-    /// report them as new arrivals; they're taken out of rule matching once
-    /// (so two rules can't bounce a file between watched folders forever).
-    rule_moved: std::collections::HashSet<PathBuf>,
+    /// Paths watch rules just produced (move destinations, command inputs);
+    /// kept out of rule matching so rules can't retrigger themselves.
+    rule_generated: domain::GeneratedPaths,
     /// Most-recently-visited directories, front-first. Persisted to
     /// `~/.rho-state.yaml`. Updated on every successful navigate.
     recent_locations: Vec<PathBuf>,
@@ -492,7 +491,7 @@ impl App {
             ftp_server: None,
             pending_new_files: std::collections::VecDeque::new(),
             pending_rule_confirms: Vec::new(),
-            rule_moved: std::collections::HashSet::new(),
+            rule_generated: domain::GeneratedPaths::default(),
             recent_locations,
             modal_scroll_y: 0.0,
             modal_viewport_h: None,
@@ -1534,7 +1533,7 @@ impl App {
                             if jobs.is_empty() {
                                 None
                             } else {
-                                Some(Task::batch(jobs.into_iter().map(watch_rules_task)))
+                                Some(self.dispatch_rule_jobs(jobs))
                             }
                         }
                         // NewFiles uses NewFilesPickSide / PromptCancel, never
@@ -2099,10 +2098,11 @@ impl App {
                 // Watch rules first (looked up from the live config, so they
                 // hot-reload). Planning is pure; readiness checks (settled
                 // size, non-empty, identity) run in the background job.
-                // Files a rule just moved here skip the rules once.
+                // Files a rule just produced here skip the rules.
+                let now = std::time::Instant::now();
                 let (generated, fresh): (Vec<String>, Vec<String>) = files
                     .into_iter()
-                    .partition(|n| self.rule_moved.remove(&folder.join(n)));
+                    .partition(|n| self.rule_generated.is_generated(&folder.join(n), now));
                 let plan = domain::plan_watch_rules(
                     &self.config.watch_rules,
                     &folder,
@@ -2124,7 +2124,7 @@ impl App {
                         .collect();
                     self.queue_rule_confirms(jobs);
                 }
-                let rules_task = Task::batch(plan.auto.into_iter().map(watch_rules_task));
+                let rules_task = self.dispatch_rule_jobs(plan.auto);
                 if files.is_empty() {
                     // Every file was handled by a rule (or the batch was
                     // empty) — no NewFiles modal.
@@ -2156,41 +2156,49 @@ impl App {
                 }
                 return rules_task;
             }
-            Message::WatchRuleApplied(job, result) => match result {
-                Ok(outcome) => {
-                    if let Some(status) = domain::watch_rule_status(&job, &outcome) {
-                        self.last_status = Some(status);
-                    }
-                    match outcome {
-                        domain::RuleOutcome::Moved(dest) => {
-                            let into_watched = dest.parent().is_some_and(|d| {
-                                self.config
-                                    .watch_folders
-                                    .iter()
-                                    .any(|w| Path::new(&expand_tilde(w)) == d)
-                            });
-                            if into_watched {
-                                self.rule_moved.insert(dest);
+            Message::WatchRuleApplied(job, result) => {
+                let now = std::time::Instant::now();
+                if matches!(job.action, domain::RuleAction::Command(_)) {
+                    // Start the grace period for a command's in-place rewrite.
+                    self.rule_generated.mark_done(job.src.clone(), now);
+                }
+                match result {
+                    Ok(outcome) => {
+                        if let Some(status) = domain::watch_rule_status(&job, &outcome) {
+                            self.last_status = Some(status);
+                            // A newer success replaces a stale watch-rule error
+                            // (but not an unrelated one).
+                            if self
+                                .last_error
+                                .as_deref()
+                                .is_some_and(|e| e.starts_with(WATCH_RULE_ERR))
+                            {
+                                self.last_error = None;
                             }
                         }
-                        // The command may have edited the file in place;
-                        // the pane watcher ignores content changes, so
-                        // refresh the folder explicitly.
-                        domain::RuleOutcome::Ran => {
-                            if let Some(dir) = job.src.parent() {
-                                return self.refresh_local_dir(dir);
+                        match outcome {
+                            domain::RuleOutcome::Moved(dest) => {
+                                self.rule_generated.mark_done(dest, now);
+                            }
+                            // The command may have edited the file in place;
+                            // the pane watcher ignores content changes, so
+                            // refresh the folder explicitly.
+                            domain::RuleOutcome::Ran => {
+                                if let Some(dir) = job.src.parent() {
+                                    return self.refresh_local_dir(dir);
+                                }
+                            }
+                            domain::RuleOutcome::Skipped(why) => {
+                                eprintln!("watch rule skipped {}: {}", job.src.display(), why);
                             }
                         }
-                        domain::RuleOutcome::Skipped(why) => {
-                            eprintln!("watch rule skipped {}: {}", job.src.display(), why);
-                        }
+                    }
+                    Err(e) => {
+                        eprintln!("watch rule failed for {}: {}", job.src.display(), e);
+                        self.last_error = Some(format!("{}{}", WATCH_RULE_ERR, e));
                     }
                 }
-                Err(e) => {
-                    eprintln!("watch rule failed for {}: {}", job.src.display(), e);
-                    self.last_error = Some(format!("Watch rule failed: {}", e));
-                }
-            },
+            }
             Message::NewFilesPickSide(side) => {
                 if let Some(Prompt::NewFiles { folder, files, .. }) = self.prompt.take() {
                     let folder_path = folder.clone();
@@ -3090,20 +3098,31 @@ impl App {
         }
     }
 
-    /// Surface `confirm: true` watch-rule jobs: grow an already-open confirm
-    /// modal, open one if nothing else is showing, else queue for
-    /// [`Self::show_next_pending`].
+    /// Surface `confirm: true` watch-rule jobs: open the confirm modal if
+    /// nothing else is showing, else queue for [`Self::show_next_pending`].
+    /// An already-open confirm modal is never grown — Apply must run exactly
+    /// the batch the user is looking at — so later arrivals queue too.
     fn queue_rule_confirms(&mut self, jobs: Vec<domain::RuleJob>) {
-        match &mut self.prompt {
-            Some(Prompt::ConfirmWatchRules { jobs: open, .. }) => open.extend(jobs),
-            None => {
-                self.prompt = Some(Prompt::ConfirmWatchRules {
-                    jobs,
-                    focus: DeleteFocus::Confirm,
-                });
-            }
-            Some(_) => self.pending_rule_confirms.extend(jobs),
+        if self.prompt.is_none() {
+            self.prompt = Some(Prompt::ConfirmWatchRules {
+                jobs,
+                focus: DeleteFocus::Confirm,
+            });
+        } else {
+            self.pending_rule_confirms.extend(jobs);
         }
+    }
+
+    /// Start one task per rule job. A command job's input is marked as
+    /// rule-generated for as long as it runs, so an in-place rewrite
+    /// (`sed -i` renames over it) doesn't retrigger the rule.
+    fn dispatch_rule_jobs(&mut self, jobs: Vec<domain::RuleJob>) -> Task<Message> {
+        for job in &jobs {
+            if matches!(job.action, domain::RuleAction::Command(_)) {
+                self.rule_generated.mark_running(job.src.clone());
+            }
+        }
+        Task::batch(jobs.into_iter().map(watch_rules_task))
     }
 
     /// Record (or clear) `last_error` from a batch of per-source results.
@@ -3588,6 +3607,10 @@ fn is_zip(path: &std::path::Path) -> bool {
 /// `None` when nothing failed. `verb` is the capitalised action
 /// ("Copy", "Move", …). Surfaces the first failure verbatim, with a
 /// `(N errors)` count when more than one source failed.
+/// Prefix of `last_error` for a failed watch rule, so a later rule success
+/// can tell its own stale error from an unrelated one.
+const WATCH_RULE_ERR: &str = "Watch rule failed: ";
+
 fn batch_error_message<'a>(
     verb: &str,
     errors: impl IntoIterator<Item = &'a String>,
