@@ -357,6 +357,52 @@ pub fn view_modal<'a>(
             ]
             .spacing(10)
         }
+        Prompt::ConfirmWatchRules { jobs, focus } => {
+            let cancel_style: fn(&Theme, button::Status) -> button::Style =
+                if *focus == DeleteFocus::Cancel {
+                    button::primary
+                } else {
+                    button::secondary
+                };
+            let confirm_style: fn(&Theme, button::Status) -> button::Style =
+                if *focus == DeleteFocus::Confirm {
+                    button::primary
+                } else {
+                    button::secondary
+                };
+
+            // Cap the listed jobs so a big burst doesn't grow the modal
+            // past the window.
+            const MAX_LISTED: usize = 8;
+            let mut list = column![].spacing(2);
+            for job in jobs.iter().take(MAX_LISTED) {
+                list = list.push(text(format!("• {}", job.describe())).size(12));
+            }
+            if jobs.len() > MAX_LISTED {
+                list = list.push(
+                    text(format!("…and {} more", jobs.len() - MAX_LISTED)).size(12),
+                );
+            }
+
+            let actions = row![
+                button(text("Skip"))
+                    .on_press(Message::PromptCancel)
+                    .padding(Padding::from([6, 16]))
+                    .style(cancel_style),
+                button(text("Apply"))
+                    .on_press(Message::PromptSubmit)
+                    .padding(Padding::from([6, 16]))
+                    .style(confirm_style),
+            ]
+            .spacing(10);
+            column![
+                text("Apply watch rules?").size(15),
+                list,
+                actions,
+                text("Tab or ←/→ switch  ·  Enter activate  ·  Esc skip").size(11),
+            ]
+            .spacing(10)
+        }
         Prompt::NewFiles {
             folder,
             files,

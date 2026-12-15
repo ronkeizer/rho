@@ -43,6 +43,7 @@ use fs_ops::{
     open_claude_code, open_folder_in_editor, open_terminal,
     paperless_download_task, paperless_search_task,
     pane_watch_subscription, ps_task, quick_view_task, run_file_action_in_terminal, run_file_action_task,
+    watch_rules_task,
     sample_stats_task,
     ssh_connect, ssh_servers_task, uncompress_task,
 };
@@ -177,6 +178,8 @@ pub(crate) enum Message {
     WatchedDirChanged(PathBuf),
     /// User picked a pane in the NewFiles modal.
     NewFilesPickSide(Side),
+    /// A batch of `watch_rules` jobs finished (see `fs_ops::watch_rules_task`).
+    WatchRulesApplied(Vec<(domain::RuleJob, Result<(), String>)>),
     /// Open the command-palette modal (Cmd+Shift+P).
     OpenCommandPalette,
     /// Move the highlight in the current filterable modal (Open / CommandPalette)
@@ -369,6 +372,9 @@ struct App {
     /// New-file detections that arrived while another modal was open. Drained
     /// FIFO when the current modal closes.
     pending_new_files: std::collections::VecDeque<(PathBuf, Vec<String>)>,
+    /// `confirm: true` watch-rule jobs that arrived while another modal was
+    /// open. Shown (as one ConfirmWatchRules modal) before queued NewFiles.
+    pending_rule_confirms: Vec<domain::RuleJob>,
     /// Most-recently-visited directories, front-first. Persisted to
     /// `~/.rho-state.yaml`. Updated on every successful navigate.
     recent_locations: Vec<PathBuf>,
@@ -481,6 +487,7 @@ impl App {
             last_status: None,
             ftp_server: None,
             pending_new_files: std::collections::VecDeque::new(),
+            pending_rule_confirms: Vec::new(),
             recent_locations,
             modal_scroll_y: 0.0,
             modal_viewport_h: None,
@@ -924,6 +931,17 @@ impl App {
                     other => other,
                 }
             }
+            (Some(Prompt::ConfirmWatchRules { focus, .. }), m) => {
+                let focus = *focus;
+                match m {
+                    Message::ActivateSelection => match focus {
+                        DeleteFocus::Confirm => Message::PromptSubmit,
+                        DeleteFocus::Cancel => Message::PromptCancel,
+                    },
+                    Message::SwitchSide => Message::SwitchPromptFocus,
+                    other => other,
+                }
+            }
             (Some(Prompt::NewFiles { focus, .. }), m) => {
                 let focus = *focus;
                 match m {
@@ -1192,7 +1210,8 @@ impl App {
             }
             Message::SwitchPromptFocus => match self.prompt.as_mut() {
                 Some(Prompt::Delete { focus, .. })
-                | Some(Prompt::ConfirmLargeExtract { focus, .. }) => *focus = focus.toggle(),
+                | Some(Prompt::ConfirmLargeExtract { focus, .. })
+                | Some(Prompt::ConfirmWatchRules { focus, .. }) => *focus = focus.toggle(),
                 Some(Prompt::NewFiles { focus, .. }) => *focus = focus.next(),
                 Some(Prompt::FtpInfo { focus, .. }) => *focus = focus.toggle(),
                 Some(Prompt::FtpReplace { focus, .. }) => *focus = focus.toggle(),
@@ -1327,6 +1346,7 @@ impl App {
                         }
                         Prompt::Delete { .. }
                         | Prompt::ConfirmLargeExtract { .. }
+                        | Prompt::ConfirmWatchRules { .. }
                         | Prompt::NewFiles { .. }
                         | Prompt::FtpInfo { .. }
                         | Prompt::FtpReplace { .. }
@@ -1504,6 +1524,13 @@ impl App {
                         Prompt::ConfirmLargeExtract { archive_path, .. } => {
                             self.extract_in_progress = Some(archive_path.clone());
                             Some(extract_to_temp_task(archive_path))
+                        }
+                        Prompt::ConfirmWatchRules { jobs, .. } => {
+                            if jobs.is_empty() {
+                                None
+                            } else {
+                                Some(watch_rules_task(jobs))
+                            }
                         }
                         // NewFiles uses NewFilesPickSide / PromptCancel, never
                         // PromptSubmit. If we somehow get here, just drop it.
@@ -2064,10 +2091,33 @@ impl App {
                 return self.refresh_local_dir(&folder);
             }
             Message::NewFilesDetected(folder, files) => {
+                // Watch rules first (looked up from the live config, so they
+                // hot-reload). Zero-byte files skip the rules: Firefox
+                // creates the final name empty before the download lands,
+                // and the completing rename fires a fresh event.
+                let plan = domain::plan_watch_rules(
+                    &self.config.watch_rules,
+                    &folder,
+                    files,
+                    |name| {
+                        std::fs::metadata(folder.join(name))
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                    },
+                    &|p| PathBuf::from(expand_tilde(p)),
+                );
+                let files = plan.unmatched;
+                if !plan.confirm.is_empty() {
+                    self.queue_rule_confirms(plan.confirm);
+                }
+                let rules_task = if plan.auto.is_empty() {
+                    Task::none()
+                } else {
+                    watch_rules_task(plan.auto)
+                };
                 if files.is_empty() {
-                    // Shouldn't happen — the watcher only emits non-empty
-                    // batches — but guard so a stray empty event doesn't pop
-                    // an empty modal.
+                    // Every file was handled by a rule (or the batch was
+                    // empty) — no NewFiles modal.
                 } else if let Some(Prompt::NewFiles {
                     folder: open_folder,
                     files: open_files,
@@ -2093,6 +2143,18 @@ impl App {
                     });
                 } else {
                     domain::merge_pending_new_files(&mut self.pending_new_files, folder, files);
+                }
+                return rules_task;
+            }
+            Message::WatchRulesApplied(results) => {
+                if let Some(status) = domain::watch_rules_status(&results) {
+                    self.last_status = Some(status);
+                }
+                self.record_batch_errors("Watch rule", &results);
+                for (job, r) in &results {
+                    if let Err(e) = r {
+                        eprintln!("watch rule failed for {}: {}", job.src.display(), e);
+                    }
                 }
             }
             Message::NewFilesPickSide(side) => {
@@ -2978,12 +3040,35 @@ impl App {
         if self.prompt.is_some() {
             return;
         }
+        if !self.pending_rule_confirms.is_empty() {
+            self.prompt = Some(Prompt::ConfirmWatchRules {
+                jobs: std::mem::take(&mut self.pending_rule_confirms),
+                focus: DeleteFocus::Confirm,
+            });
+            return;
+        }
         if let Some((folder, files)) = self.pending_new_files.pop_front() {
             self.prompt = Some(Prompt::NewFiles {
                 folder,
                 files,
                 focus: NewFilesFocus::No,
             });
+        }
+    }
+
+    /// Surface `confirm: true` watch-rule jobs: grow an already-open confirm
+    /// modal, open one if nothing else is showing, else queue for
+    /// [`Self::show_next_pending`].
+    fn queue_rule_confirms(&mut self, jobs: Vec<domain::RuleJob>) {
+        match &mut self.prompt {
+            Some(Prompt::ConfirmWatchRules { jobs: open, .. }) => open.extend(jobs),
+            None => {
+                self.prompt = Some(Prompt::ConfirmWatchRules {
+                    jobs,
+                    focus: DeleteFocus::Confirm,
+                });
+            }
+            Some(_) => self.pending_rule_confirms.extend(jobs),
         }
     }
 

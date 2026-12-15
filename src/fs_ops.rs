@@ -2883,6 +2883,51 @@ fn run_file_action(command: &str, cwd: &Path) -> Result<(), String> {
     }
 }
 
+/// Run matched `watch_rules` jobs (see [`crate::domain::plan_watch_rules`]) in
+/// one blocking batch and report each outcome via
+/// [`Message::WatchRulesApplied`].
+pub fn watch_rules_task(jobs: Vec<crate::domain::RuleJob>) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                jobs.into_iter()
+                    .map(|job| {
+                        let r = apply_rule_job(&job);
+                        (job, r)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default()
+        },
+        Message::WatchRulesApplied,
+    )
+}
+
+/// Blocking body for one rule job. A move creates the target directory if
+/// needed and never overwrites: a name collision becomes `name (1).ext`. A
+/// command runs like a background file action, in the file's folder.
+pub fn apply_rule_job(job: &crate::domain::RuleJob) -> Result<(), String> {
+    use crate::domain::RuleAction;
+    let name = job.file_name();
+    if !job.src.exists() {
+        return Err(format!("{}: no longer exists", name));
+    }
+    match &job.action {
+        RuleAction::MoveTo(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("{}: can't create {}: {}", name, dir.display(), e))?;
+            let dest = unique_path(dir, &name);
+            move_path(&job.src, &dest)
+                .map_err(|e| format!("{} → {}: {}", name, dir.display(), e))
+        }
+        RuleAction::Command(cmd) => {
+            let cwd = job.src.parent().unwrap_or(&job.src);
+            run_file_action(cmd, cwd).map_err(|e| format!("{}: {}", name, e))
+        }
+    }
+}
+
 /// Run a custom file-action `command` in a new terminal window, with `cwd` as
 /// the working directory. Used for actions flagged `terminal: true` — long or
 /// interactive commands whose output the user wants to see. Fire-and-forget
@@ -4085,6 +4130,49 @@ mod tests {
         let missing = dir.path().join("nope");
         let dst = dir.path().join("dst");
         assert!(move_path(&missing, &dst).is_err());
+    }
+
+    #[test]
+    fn apply_rule_job_moves_into_new_dir_without_overwriting() {
+        use crate::domain::{RuleAction, RuleJob};
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("deep/Saved");
+        let run = |content: &str| {
+            let src = dir.path().join("book.epub");
+            std::fs::write(&src, content).unwrap();
+            let job = RuleJob { src: src.clone(), action: RuleAction::MoveTo(dest.clone()) };
+            apply_rule_job(&job).unwrap();
+            assert!(!src.exists());
+        };
+        run("first");
+        run("second");
+        assert_eq!(std::fs::read_to_string(dest.join("book.epub")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(dest.join("book (1).epub")).unwrap(), "second");
+    }
+
+    #[test]
+    fn apply_rule_job_missing_source_errors() {
+        use crate::domain::{RuleAction, RuleJob};
+        let dir = tempfile::tempdir().unwrap();
+        let job = RuleJob {
+            src: dir.path().join("gone.epub"),
+            action: RuleAction::MoveTo(dir.path().join("out")),
+        };
+        let err = apply_rule_job(&job).unwrap_err();
+        assert!(err.contains("no longer exists"), "got: {}", err);
+        assert!(!dir.path().join("out").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rule_job_runs_command_in_file_folder() {
+        use crate::domain::{RuleAction, RuleJob};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "x").unwrap();
+        let job = RuleJob { src, action: RuleAction::Command("touch marker".into()) };
+        apply_rule_job(&job).unwrap();
+        assert!(dir.path().join("marker").exists());
     }
 
     #[test]
