@@ -371,18 +371,15 @@ pub fn view_modal<'a>(
                     button::secondary
                 };
 
-            // Cap the listed jobs so a big burst doesn't grow the modal
-            // past the window.
-            const MAX_LISTED: usize = 8;
-            let mut list = column![].spacing(2);
-            for job in jobs.iter().take(MAX_LISTED) {
-                list = list.push(text(format!("• {}", job.describe())).size(12));
+            // Every job is listed (Apply runs all of them, so all must be
+            // reviewable); a long list scrolls instead of growing the modal.
+            let mut rows = column![].spacing(2);
+            for job in jobs {
+                rows = rows.push(text(format!("• {}", job.describe())).size(12));
             }
-            if jobs.len() > MAX_LISTED {
-                list = list.push(
-                    text(format!("…and {} more", jobs.len() - MAX_LISTED)).size(12),
-                );
-            }
+            let list = scrollable(rows).height(Length::Fixed(
+                (jobs.len() as f32 * 18.0).clamp(18.0, 220.0),
+            ));
 
             let actions = row![
                 button(text("Skip"))

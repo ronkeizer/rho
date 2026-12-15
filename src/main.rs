@@ -178,8 +178,8 @@ pub(crate) enum Message {
     WatchedDirChanged(PathBuf),
     /// User picked a pane in the NewFiles modal.
     NewFilesPickSide(Side),
-    /// A batch of `watch_rules` jobs finished (see `fs_ops::watch_rules_task`).
-    WatchRulesApplied(Vec<(domain::RuleJob, Result<(), String>)>),
+    /// One `watch_rules` job finished (see `fs_ops::watch_rules_task`).
+    WatchRuleApplied(domain::RuleJob, Result<domain::RuleOutcome, String>),
     /// Open the command-palette modal (Cmd+Shift+P).
     OpenCommandPalette,
     /// Move the highlight in the current filterable modal (Open / CommandPalette)
@@ -375,6 +375,10 @@ struct App {
     /// `confirm: true` watch-rule jobs that arrived while another modal was
     /// open. Shown (as one ConfirmWatchRules modal) before queued NewFiles.
     pending_rule_confirms: Vec<domain::RuleJob>,
+    /// Destinations of rule moves into a *watched* folder. The watcher will
+    /// report them as new arrivals; they're taken out of rule matching once
+    /// (so two rules can't bounce a file between watched folders forever).
+    rule_moved: std::collections::HashSet<PathBuf>,
     /// Most-recently-visited directories, front-first. Persisted to
     /// `~/.rho-state.yaml`. Updated on every successful navigate.
     recent_locations: Vec<PathBuf>,
@@ -488,6 +492,7 @@ impl App {
             ftp_server: None,
             pending_new_files: std::collections::VecDeque::new(),
             pending_rule_confirms: Vec::new(),
+            rule_moved: std::collections::HashSet::new(),
             recent_locations,
             modal_scroll_y: 0.0,
             modal_viewport_h: None,
@@ -1529,7 +1534,7 @@ impl App {
                             if jobs.is_empty() {
                                 None
                             } else {
-                                Some(watch_rules_task(jobs))
+                                Some(Task::batch(jobs.into_iter().map(watch_rules_task)))
                             }
                         }
                         // NewFiles uses NewFilesPickSide / PromptCancel, never
@@ -2092,29 +2097,34 @@ impl App {
             }
             Message::NewFilesDetected(folder, files) => {
                 // Watch rules first (looked up from the live config, so they
-                // hot-reload). Zero-byte files skip the rules: Firefox
-                // creates the final name empty before the download lands,
-                // and the completing rename fires a fresh event.
+                // hot-reload). Planning is pure; readiness checks (settled
+                // size, non-empty, identity) run in the background job.
+                // Files a rule just moved here skip the rules once.
+                let (generated, fresh): (Vec<String>, Vec<String>) = files
+                    .into_iter()
+                    .partition(|n| self.rule_moved.remove(&folder.join(n)));
                 let plan = domain::plan_watch_rules(
                     &self.config.watch_rules,
                     &folder,
-                    files,
-                    |name| {
-                        std::fs::metadata(folder.join(name))
-                            .map(|m| m.len() > 0)
-                            .unwrap_or(false)
-                    },
+                    fresh,
                     &|p| PathBuf::from(expand_tilde(p)),
                 );
-                let files = plan.unmatched;
+                let mut files = generated;
+                files.extend(plan.unmatched);
                 if !plan.confirm.is_empty() {
-                    self.queue_rule_confirms(plan.confirm);
+                    // Pin each file's identity so a swap-in under the same
+                    // name while the modal is open isn't acted on.
+                    let jobs = plan
+                        .confirm
+                        .into_iter()
+                        .map(|mut j| {
+                            j.expect_id = fs_ops::file_id(&j.src);
+                            j
+                        })
+                        .collect();
+                    self.queue_rule_confirms(jobs);
                 }
-                let rules_task = if plan.auto.is_empty() {
-                    Task::none()
-                } else {
-                    watch_rules_task(plan.auto)
-                };
+                let rules_task = Task::batch(plan.auto.into_iter().map(watch_rules_task));
                 if files.is_empty() {
                     // Every file was handled by a rule (or the batch was
                     // empty) — no NewFiles modal.
@@ -2146,17 +2156,41 @@ impl App {
                 }
                 return rules_task;
             }
-            Message::WatchRulesApplied(results) => {
-                if let Some(status) = domain::watch_rules_status(&results) {
-                    self.last_status = Some(status);
-                }
-                self.record_batch_errors("Watch rule", &results);
-                for (job, r) in &results {
-                    if let Err(e) = r {
-                        eprintln!("watch rule failed for {}: {}", job.src.display(), e);
+            Message::WatchRuleApplied(job, result) => match result {
+                Ok(outcome) => {
+                    if let Some(status) = domain::watch_rule_status(&job, &outcome) {
+                        self.last_status = Some(status);
+                    }
+                    match outcome {
+                        domain::RuleOutcome::Moved(dest) => {
+                            let into_watched = dest.parent().is_some_and(|d| {
+                                self.config
+                                    .watch_folders
+                                    .iter()
+                                    .any(|w| Path::new(&expand_tilde(w)) == d)
+                            });
+                            if into_watched {
+                                self.rule_moved.insert(dest);
+                            }
+                        }
+                        // The command may have edited the file in place;
+                        // the pane watcher ignores content changes, so
+                        // refresh the folder explicitly.
+                        domain::RuleOutcome::Ran => {
+                            if let Some(dir) = job.src.parent() {
+                                return self.refresh_local_dir(dir);
+                            }
+                        }
+                        domain::RuleOutcome::Skipped(why) => {
+                            eprintln!("watch rule skipped {}: {}", job.src.display(), why);
+                        }
                     }
                 }
-            }
+                Err(e) => {
+                    eprintln!("watch rule failed for {}: {}", job.src.display(), e);
+                    self.last_error = Some(format!("Watch rule failed: {}", e));
+                }
+            },
             Message::NewFilesPickSide(side) => {
                 if let Some(Prompt::NewFiles { folder, files, .. }) = self.prompt.take() {
                     let folder_path = folder.clone();

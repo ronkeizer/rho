@@ -218,7 +218,7 @@ watch_rules:
 |---|---|---|
 | `pattern` | glob | Matched against the file name (`*` / `?`, case-insensitive), same as `file_actions`. |
 | `move_to` | path | Move the file into this folder. `~/` expands. The folder is created if missing. An existing file is never overwritten: the incoming one becomes `book (1).epub`. |
-| `command` | string | Run this shell line in the background, in the file's folder. Same [placeholders](#file-actions) as `file_actions`. |
+| `command` | string | Run this shell line in the background, in the file's folder. Same [placeholders](#file-actions) as `file_actions`. Not supported on Windows yet (the rule fails with an error). |
 | `folder` | path | Optional. Limit the rule to this watch folder. Omitted means every folder in `watch_folders`. |
 | `confirm` | bool | Default `false` (silent). `true` shows an **Apply watch rules?** modal listing each file and its action first. `Enter` applies, `Esc` skips (the files stay put). |
 
@@ -233,8 +233,17 @@ both is ignored.
   show as an error there and are logged to stderr.
 - Rules only see files in `watch_folders`. A rule whose `folder` isn't
   watched never fires.
+- Before acting, rho waits until the file's size and modification time stop
+  changing, so a program still writing to the file isn't interrupted. It
+  gives up after 30 minutes.
 - Zero-byte files are skipped. Firefox creates the final name empty before
   the download finishes, and the finishing rename triggers the rule then.
+- Only regular files are handled. Directories and symlinks are left alone.
+  With `confirm: true`, a file replaced under the same name while the modal
+  is open is left alone too.
+- A `move_to` pointing at the folder the file is already in does nothing.
+  A file a rule moves into another watched folder isn't run through the
+  rules again there, so two rules can't bounce it back and forth.
 - Rules are read from the live settings each time files arrive, so edits
   apply without a restart. Adding a new watch folder still needs one.
 
